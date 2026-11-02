@@ -62,3 +62,17 @@ export function hasUtc8HourPassed(hour: number, at: number = Date.now()): boolea
 export function hasQoderCampaignRefreshedToday(at: number = Date.now()): boolean {
   return hasUtc8HourPassed(QODER_CAMPAIGN_REFRESH_HOUR_UTC8, at)
 }
+
+/**
+ * 距下一次 UTC+8 的 `hour:00` 还有多少毫秒（已经过了就算**明天**那一场）。
+ *
+ * 用途：上游说「还没到刷新时刻」时，当天得**补一次**。没有它就只能等 24 小时后
+ * 的同一时刻 —— 而那个时刻大概率还是早于刷新点（默认 `every:86400` 从插件启动
+ * 时刻起算，用户装在哪一刻就永远在哪一刻跑），表现就是**每天静默漏领**。
+ */
+export function msUntilUtc8Hour(hour: number, at: number = Date.now()): number {
+  const wall = shifted(at)
+  const target = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate(), hour, 0, 0) - UTC8_OFFSET_MS
+  const delta = target - at
+  return delta > 0 ? delta : delta + 24 * 60 * 60 * 1000
+}

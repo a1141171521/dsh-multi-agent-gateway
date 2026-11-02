@@ -13,6 +13,60 @@
 
 ---
 
+## 🟢 #0z Qoder 国际版：积分显示 0 / 签到看起来一直不生效（2026-11-02）
+
+**现象**：国际版账号的积分显示不出来；每日签到也一直没到账。
+
+**根因 A（积分）**：`getQuota()` 只读 `addOnQuota.remaining`。这对外卖/试用账号是对的
+（实测 `userQuota` 恒 0），但**付费账号的月度额度在 `userQuota` 里、`addOnQuota` 可能是 0**
+—— 只看一个桶就把「有 1500 积分」显示成 0。现在改成 `qoderTotalRemaining()` 把
+`userQuota` / `addOnQuota` / `dedicatedResourcePackages` **全部相加**；
+只有单桶有余额时仍标原来源，多桶时标「全部资源包之和」。
+
+**根因 B（签到）**：签到 job 的默认 schedule 是 `every:86400`，从**插件启动时刻**起算。
+Qoder 的活动每日 **10:00（UTC+8）** 才刷新 —— 用户恰好装在一个早于 10:00 的时刻，
+就会**每天都早一步**：每次都是 `coversToday:false`（「尚未刷新」），
+而 `CheckInResult.coversToday` 的文档写着「当天稍晚会自动重试」，
+**但代码里根本没有这个重试**，于是下一次是 24 小时后同一时刻，永远领不到。
+
+**改法**：
+
+- `CheckInResult` 新增 `retryAfterMs`（适配器告诉宿主「什么时候补」）；
+- Qoder 在「尚未刷新」的两条分支上都给出 `10:00 + 2 分钟缓冲`（`core/time.ts` 新增
+  `msUntilUtc8Hour()`，纯 UTC+8 算术，不看本机时区）；
+- `runtime` 兑现它：同一天补一次（同一个 key 只留一个定时器，上限 12 小时，
+  `dispose()` 时清理）。补签走的是同一条 `tasks.checkIn()`，幂等由上游 `replayed` 保证。
+
+**验证**：单测钉住「两桶相加」「`retryAfterMs > 0` / 已刷新时不带」「`msUntilUtc8Hour`
+跨日」；本机国际版真机复测 `getQuota.remaining=200`、`checkIn → 今天已领取`。
+
+---
+
+## 🟢 #0y Qoder / Qoder CN 只能存在一个账号：登录按标签认号，标签又永远是默认值（2026-11-02）
+
+**现象**：再登录一个 Qoder 账号，列表里还是只有一条 —— 后一个把前一个顶掉了。
+
+**根因**（两层叠在一起）：
+
+1. `runtime.persistLogin()` 只按 **label** 找已有账号，找到就 `setCredentials` 覆盖（这是「重新登录换凭证」的设计）；
+2. Qoder 的 `pollLogin()` 把 `user_name` 当标签，而**设备码响应里没有 `user_name`**
+   （`src/vendor/qoder/qoder.ts` 实测注释：四个账号的昵称全缺）⇒ 标签永远落到默认的
+   「Qoder 账号」⇒ 第二个账号必然命中第一条记录。
+
+**改法**：
+
+- `LoginPollResult` 新增 **`accountKey`**（稳定身份）。Qoder 用 `user_id`（`payload.uid`），
+  Buddy 用 `credentials.uid`（昵称可能重名，不能当身份）；
+- `persistLogin()` 改成**身份优先、标签兜底**：有 `accountKey` 就按凭证里的 `uid` / `account`
+  找；找不到再按标签找；都没有才新建；
+- 新建时标签撞名自动编号（`Qoder 账号 (2)`），不再因为 `accounts.add()` 拒绝重名而退化。
+
+**验证**：新增 3 条用例 —— Qoder 有/无 `user_name` 两种响应都要带 `accountKey`；
+真 `GatewayRuntime` 里两次不同 uid 登录必须建出两个账号（标签 `(2)`）；
+同一个 uid 再登录仍然只有一条且凭证被更新。
+
+---
+
 ## 🟢 #0x issue #9：Trae 登录入口点进去必然失败 —— 整条下架（2026-11-02）
 
 **现象**：点「登录 Trae」→ 弹「获取授权链接失败」。

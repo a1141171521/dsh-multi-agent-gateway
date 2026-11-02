@@ -38,6 +38,16 @@ export interface LoginPollResult {
   credentials?: AccountCredentials
   /** 账号默认标签（昵称等；没有就用「<平台> 账号」）。 */
   label?: string
+  /**
+   * **稳定身份**（uid / 邮箱 / 手机号…），用来判断「这是同一个账号在重新登录」
+   * 还是「又登录了另一个账号」。
+   *
+   * 为什么必须有：宿主原先只按 `label` 认账号，而 Qoder 的设备码响应**不带
+   * `user_name`**（见 `src/vendor/qoder/qoder.ts` 的实测注释），标签永远落到
+   * 默认的「Qoder 账号」—— 第二次登录就被当成重新登录同一个号，
+   * 直接覆盖，表现成「一个平台只能有一个账号」。
+   */
+  accountKey?: string
 }
 
 /** 适配器可选实现的登录能力。 */

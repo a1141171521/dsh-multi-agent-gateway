@@ -70,6 +70,12 @@ function makeAdapter(id, name, options = {}) {
     checkTaskStatus: async () => ({ ok: false, supported: false, message: '上游不支持' }),
     async *requestChatStream() {},
     detectError: () => undefined,
+    ...(options.login === undefined
+      ? {}
+      : {
+          beginLogin: async () => ({ authUrl: 'https://example.com/auth', expiresInSec: 300, state: null }),
+          pollLogin: async () => options.login(),
+        }),
   }
 }
 
@@ -88,7 +94,7 @@ function harness(options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mag-gate-'))
   const adapters = [
     makeAdapter('freechan', 'Free Channel', { accountFree: true }),
-    makeAdapter('needacct', 'Needs Account'),
+    makeAdapter('needacct', 'Needs Account', { login: options.login }),
     makeAdapter('hidden', 'Hidden Platform'),
   ]
   const config = resolveConfig(
@@ -562,5 +568,61 @@ test('别误伤：有账号的 Qoder 正常在（真适配器 + 内存账号）'
   } finally {
     runtime.dispose()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ═════════ 登录建号：同一平台必须能添加多个账号（2026-11-02 用户反馈） ═════════
+//
+// 现象：Qoder / Qoder CN 只能存在一个账号，再登一个就把前一个覆盖了。
+// 根因：Qoder 的设备码响应**不带 `user_name`**（vendor 里有实测注释），
+// 标签永远落到默认的「Qoder 账号」；而宿主只按 label 认账号 ⇒ 第二次登录命中同一条
+// 记录，走 setCredentials 覆盖。修法：适配器回 `accountKey`（uid），宿主按身份认账号。
+
+function loginHarness(outcomes) {
+  const queue = [...outcomes]
+  return harness({ login: () => queue.shift() })
+}
+
+test('登录：两个不同身份（uid）必须建出两个账号，标签自动编号', async () => {
+  const h = loginHarness([
+    { status: 'ready', credentials: { token: 't1', uid: 'uid-1' }, accountKey: 'uid-1' },
+    { status: 'ready', credentials: { token: 't2', uid: 'uid-2' }, accountKey: 'uid-2' },
+  ])
+  try {
+    for (let index = 0; index < 2; index += 1) {
+      const start = await h.runtime.loginStart('needacct')
+      const done = await h.runtime.loginPoll(start.loginId)
+      assert.equal(done.status, 'ready', String(done.message))
+    }
+    const list = h.runtime.accounts.byAgent('needacct')
+    assert.equal(list.length, 2, '两个不同账号必须都在 —— 这正是用户报的「只能有一个」')
+    const labels = list.map((item) => item.label).sort()
+    assert.deepEqual(
+      labels,
+      ['needacct 账号', 'needacct 账号 (2)'],
+      '默认标签撞名时要自动编号，不能因为重名就覆盖',
+    )
+    assert.deepEqual(list.map((item) => item.credentials.uid).sort(), ['uid-1', 'uid-2'])
+  } finally {
+    teardown(h)
+  }
+})
+
+test('登录：同一个 uid 再登一次仍然是同一个账号（只换凭证，不重复建号）', async () => {
+  const h = loginHarness([
+    { status: 'ready', credentials: { token: 't1', uid: 'uid-1' }, accountKey: 'uid-1' },
+    { status: 'ready', credentials: { token: 't2', uid: 'uid-1' }, accountKey: 'uid-1' },
+  ])
+  try {
+    for (let index = 0; index < 2; index += 1) {
+      const start = await h.runtime.loginStart('needacct')
+      const done = await h.runtime.loginPoll(start.loginId)
+      assert.equal(done.status, 'ready', String(done.message))
+    }
+    const list = h.runtime.accounts.byAgent('needacct')
+    assert.equal(list.length, 1, '同一个账号重新登录不能变成两条')
+    assert.equal(list[0].credentials.token, 't2', '凭证要被更新')
+  } finally {
+    teardown(h)
   }
 })

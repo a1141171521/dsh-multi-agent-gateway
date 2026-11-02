@@ -276,6 +276,25 @@ test('Qoder getQuota：没有 addOnQuota 时回退 userQuota，再没有才算�
   assert.equal(second.extra.remainingSource, '全部资源包之和')
 })
 
+test('Qoder getQuota：付费账号的 userQuota 不能被 addOnQuota 的 0 掩盖', async () => {
+  // 用户报「国际版一直获取不到积分信息」：付费/新账号的月度额度在 userQuota，
+  // addOnQuota 可能是 0。只读一个桶就会把 1500 显示成 0。
+  const body = {
+    qoderUsage: {
+      userQuota: { total: 2000, used: 500, remaining: 1500, unit: 'credits' },
+      addOnQuota: { total: 0, used: 0, remaining: 0, unit: 'credits' },
+    },
+  }
+  const snapshot = await new QoderAdapter(QODER_CN).getQuota(
+    record(),
+    fakeCtx({ [USAGE_PATH]: { body } }, AFTER_REFRESH),
+  )
+  assert.equal(snapshot.remaining, 1500, '两个桶要相加，不能只看 addOnQuota')
+  assert.equal(snapshot.extra.remainingSource, '全部资源包之和')
+  assert.equal(snapshot.total, 2000)
+  assert.equal(snapshot.used, 500)
+})
+
 test('Qoder getQuota：查询失败给原因，不给 0', async () => {
   const adapter = new QoderAdapter(QODER_CN)
   const unauthorized = await adapter.getQuota(
@@ -550,7 +569,12 @@ test('Qoder checkIn：刷新前后两条分支给出不同结论（同一份响�
   const after = await adapter.checkIn(record(), fakeCtx({ [CAMPAIGNS_PATH]: { body } }, AFTER_REFRESH))
   assert.equal(before.coversToday, false)
   assert.equal(before.message.includes('今天已领取'), false)
+  assert.ok(
+    before.retryAfterMs > 0,
+    '刷新前必须告诉宿主什么时候补 —— 否则下一次仍是 24h 后同一时刻，永远早于 10:00',
+  )
   assert.equal(after.coversToday, undefined, '已刷新时不写该字段（缺省视为 true）')
+  assert.equal(after.retryAfterMs, undefined, '已刷新不需要补签')
   assert.equal(after.message, '今天已领取')
 })
 

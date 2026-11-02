@@ -368,16 +368,47 @@ export class GatewayRuntime {
     }
   }
 
-  /** 登录成功后的统一落盘：同名标签就换凭证，否则新建。 */
+  /**
+   * 登录成功后的统一落盘：**身份优先，标签兜底**。
+   *
+   * 老实现只按 `label` 找账号 —— 一旦登录拿不到昵称（Qoder 的设备码响应就没有
+   * `user_name`），标签永远是默认的「Qoder 账号」，于是「再加一个账号」会命中
+   * 同一个 label ⇒ 走 `setCredentials` 覆盖，用户看到的就是「只能存在一个账号」。
+   *
+   * 现在的顺序：
+   *   1. 有 `accountKey` ⇒ 按**凭证里的稳定身份**（`uid` / `account`）找，找到就是重新登录；
+   *   2. 没有 `accountKey` ⇒ 退回按标签找（兼容老适配器）；
+   *   3. 还找不到 ⇒ 新建，且标签撞名时自动加 `(2)`、`(3)` 后缀（`accounts.add` 不允许重名）。
+   */
   private persistLogin(
     agentId: string,
     label: string,
     credentials: AccountCredentials,
+    accountKey?: string,
   ): { created: boolean; record: AccountRecord } {
-    let record: AccountRecord | undefined = this.accounts.byAgent(agentId).find((item) => item.label === label)
+    const list = this.accounts.byAgent(agentId)
+    const identityOf = (item: AccountRecord): string | undefined => {
+      const uid = item.credentials.uid
+      if (typeof uid === 'string' && uid !== '') return uid
+      const account = item.credentials.account
+      if (typeof account === 'string' && account !== '') return account
+      return undefined
+    }
+
+    let record: AccountRecord | undefined
+    if (accountKey !== undefined) {
+      record = list.find((item) => identityOf(item) === accountKey)
+      // 老账号可能还没存 uid：只在它没有身份时按标签认（有身份的说明是另一个号）
+      if (record === undefined) {
+        record = list.find((item) => item.label === label && identityOf(item) === undefined)
+      }
+    } else {
+      record = list.find((item) => item.label === label)
+    }
+
     let created = false
     if (record === undefined) {
-      record = this.accounts.add({ agentId, label, credentials })
+      record = this.accounts.add({ agentId, label: this.uniqueLabel(list, label), credentials })
       created = true
     } else {
       record = this.accounts.setCredentials(record.id, { ...record.credentials, ...credentials })
@@ -387,6 +418,17 @@ export class GatewayRuntime {
     this.afterAccountsChanged()
     this.accounts.persistState()
     return { created, record }
+  }
+
+  /** 同一个 Agent 下标签不能重名（`accounts.add` 会抛），撞名就加序号。 */
+  private uniqueLabel(list: AccountRecord[], wanted: string): string {
+    const taken = new Set(list.map((item) => item.label))
+    if (!taken.has(wanted)) return wanted
+    for (let index = 2; index < 1000; index += 1) {
+      const candidate = `${wanted} (${index})`
+      if (!taken.has(candidate)) return candidate
+    }
+    throw new Error(`无法为「${wanted}」生成唯一标签（同名账号太多了）`)
   }
 
   /**
@@ -425,7 +467,12 @@ export class GatewayRuntime {
       }
       this.loginSessions.delete(loginId)
       const label = outcome.label !== undefined && outcome.label !== '' ? outcome.label : generic.label
-      const { created, record } = this.persistLogin(session.agentId, label, outcome.credentials ?? { token: '' })
+      const { created, record } = this.persistLogin(
+        session.agentId,
+        label,
+        outcome.credentials ?? { token: '' },
+        outcome.accountKey,
+      )
       this.logger.info(`${created ? '已登录并新增账号' : '已更新已有账号'}：${record.id}`)
       return {
         status: 'ready',
@@ -798,6 +845,7 @@ export class GatewayRuntime {
             firstRunDelayMs: (offsetBase + index * 5) * 1000,
             run: async () => {
               const outcome = await this.tasks.checkIn(account)
+              this.planCheckInRetry(`checkin:${agentId}:${account.id}`, account, outcome)
               return outcome.message
             },
           })
@@ -891,9 +939,50 @@ export class GatewayRuntime {
   }
 
   /** 停掉一切。 */
+  /** checkin job key → 补签定时器（同一天只留一个）。 */
+  private readonly checkInRetries = new Map<string, ReturnType<typeof setTimeout>>()
+
+  /**
+   * 「还没到刷新时刻」时当天补签一次。
+   *
+   * 为什么必须有：签到 job 的默认 schedule 是 `every:86400`，从**插件启动时刻**
+   * 起算 —— 用户装在一个早于刷新点（Qoder 是 10:00 UTC+8）的时刻，就会**每天
+   * 都早一步**，`coversToday:false` 只说明「今天还没算签」，但没人会再跑一次，
+   * 于是表现为「签到一直不生效」。适配器在结果里给 `retryAfterMs`，这里兑现它。
+   *
+   * 同一天只补一次（同一个 key 只留一个定时器），避免反复失败时堆积。
+   */
+  private planCheckInRetry(
+    key: string,
+    account: AccountRecord,
+    outcome: { retryAfterMs?: number; message?: string },
+  ): void {
+    if (outcome.retryAfterMs === undefined || outcome.retryAfterMs <= 0) return
+    if (this.checkInRetries.has(key)) return
+    // 上限 12 小时：迟到太多还不如等下一个周期，别把定时器挂一整天。
+    const delay = Math.min(outcome.retryAfterMs, 12 * 60 * 60 * 1000)
+    const timer = setTimeout(() => {
+      this.checkInRetries.delete(key)
+      void this.tasks.checkIn(account).catch((error: unknown) => {
+        this.logger.warn(
+          '补签失败',
+          `${account.label}：${error instanceof Error ? error.message : String(error)}`,
+        )
+      })
+    }, delay)
+    timer.unref?.()
+    this.checkInRetries.set(key, timer)
+    this.logger.info(
+      `签到未到位，${Math.round(delay / 60_000)} 分钟后补一次`,
+      `${account.label}：${outcome.message ?? ''}`,
+    )
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    for (const timer of this.checkInRetries.values()) clearTimeout(timer)
+    this.checkInRetries.clear()
     this.scheduler.stop()
     this.stateWriter.flush()
     try {

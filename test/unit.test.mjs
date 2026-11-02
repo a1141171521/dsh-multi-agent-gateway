@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { classify, flattenBody, isAbortError, parseResetAtFromBody, parseRetryAfter, failureOf } from '../lib/core/errors.js'
-import { utc8DateString, utc8Hour, hasQoderCampaignRefreshedToday } from '../lib/core/time.js'
+import { utc8DateString, utc8Hour, hasQoderCampaignRefreshedToday, msUntilUtc8Hour } from '../lib/core/time.js'
 import { checkInKey, taskKey } from '../lib/core/tasks.js'
 import { redactSecret, redactDeep, CredentialVault } from '../lib/core/crypto.js'
 import { MemoryCache, TokenBucket, Semaphore } from '../lib/core/cache.js'
@@ -423,6 +423,15 @@ test('Qoder 活动刷新时刻：10:00（UTC+8）之前不算今天已刷新', (
   const after = Date.parse('2026-10-19T10:00:00+08:00')
   assert.equal(hasQoderCampaignRefreshedToday(before), false)
   assert.equal(hasQoderCampaignRefreshedToday(after), true)
+})
+
+test('msUntilUtc8Hour：早于目标算今天，晚于目标算明天', () => {
+  // 08:30 UTC+8 → 10:00 还有 1.5 小时
+  assert.equal(msUntilUtc8Hour(10, Date.parse('2026-10-19T08:30:00+08:00')), 90 * 60_000)
+  // 11:00 UTC+8 → 已经过了，算明天 10:00，23 小时
+  assert.equal(msUntilUtc8Hour(10, Date.parse('2026-10-19T11:00:00+08:00')), 23 * 60 * 60_000)
+  // 正好卡在 10:00:00 → 算明天（否则会立刻重跑一次）
+  assert.equal(msUntilUtc8Hour(10, Date.parse('2026-10-19T10:00:00+08:00')), 24 * 60 * 60_000)
 })
 
 test('failureOf 只带上真正给了的字段', () => {
@@ -2890,6 +2899,28 @@ test('Qoder 登录：设备码响应里的 user_id 必须存成 uid（否则对�
   assert.equal(ready.credentials.uid, '00000000-0000-4000-8000-000000000001', '登录响应里的 user_id 要存成 uid')
   assert.equal(ready.credentials.token, 'dt-opaque-token')
   assert.equal(ready.label, '张三', 'user_name 用作账号标签')
+  assert.equal(
+    ready.accountKey,
+    '00000000-0000-4000-8000-000000000001',
+    'accountKey 必须是稳定身份 —— 宿主靠它区分「新账号」与「重新登录」',
+  )
+})
+
+test('Qoder 登录：响应没有 user_name 时仍要给出 accountKey（否则第二个号会覆盖第一个）', async () => {
+  // 实测设备码响应**通常不带 user_name**（vendor 注释里四个账号全缺）。
+  // 那时标签会落到默认的「Qoder 账号」，宿主若只按 label 认账号，
+  // 第二个账号就会被当成重新登录，直接覆盖 —— issue「只能存在一个账号」。
+  const ctx = loginCtx(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ data: { token: 'dt-2', user_id: 'u-2' } }),
+  }))
+  const adapter = new QoderAdapter(QODER_CN)
+  const start = await adapter.beginLogin(ctx)
+  const ready = await adapter.pollLogin(start.state, ctx)
+  assert.equal(ready.status, 'ready')
+  assert.equal(ready.label, undefined, '没有昵称就不给标签，交给宿主用默认名 + 编号')
+  assert.equal(ready.accountKey, 'u-2', '但身份必须有，否则宿主分不清两个账号')
 })
 
 test('Qoder uid 补齐：上游用量接口能给出 uid，且能在多个端点间兜底', async () => {
