@@ -78,6 +78,15 @@ export interface RequestLogEntry {
   cacheReadTokens?: number
   /** 写入前缀缓存的 token（首轮冷启动时才有）。 */
   cacheWriteTokens?: number
+  /**
+   * `inputTokens` 的口径。
+   *
+   * `'uncached'` = **不含**缓存命中（DSH 的 `uncachedInputTokens` 契约，0.3.8 起）。
+   * 老记录没有这个字段 —— 那时候 `inputTokens` 是**完整 prompt**（含 cacheRead），
+   * 算命中率的分母是 `inputTokens`；新记录的分母必须是 `inputTokens + cacheReadTokens`。
+   * 不区分的话，历史数据会集体「腰斩」（issue #8）。
+   */
+  inputSemantics?: 'uncached'
   /** 该模型的倍率（0 = 免费）。 */
   multiplier?: number
   free?: boolean

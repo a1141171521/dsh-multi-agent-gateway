@@ -13,6 +13,53 @@
 
 ---
 
+## 🟢 #0x issue #9：Trae 登录入口点进去必然失败 —— 整条下架（2026-11-02）
+
+**现象**：点「登录 Trae」→ 弹「获取授权链接失败」。
+
+**根因**：`TraeAdapter` **没有实现** `beginLogin` / `pollLogin`（见 `src/adapters/trae.ts`
+文件头：OAuth 那套 32KB 不在本期范围），而账号页对**每个 visible 平台**都画「登录」按钮
+⇒ `runtime.startLogin()` 抛「「Trae」适配器没有实现登录」；界面又不提供手工填 token 的入口
+（所有账号都走登录流程）⇒ 用户是死路。
+
+**改法**：产品层面下架，而不是 `visible: false`（那只是默认值，用户显式打开还会看到）：
+
+- `src/config.ts` 新增 `RETIRED_AGENTS = ['trae']`；
+- 从 `AGENT_ORDER`（`src/adapters/index.ts`）、`client.js` 的 `AGENTS`、config schema 的
+  `agents` 键、`plugin.json` 的 `contributes.llmProviders` 四处一起移除；
+- `runtime.isAgentExposed()` 对它恒为 `false` —— 就算有人手工把 `visible: true` 写回去也没用。
+
+适配器代码与 `test/adapters/trae.test.mjs` 保留（协议层能跑），将来补上 OAuth 再解除。
+README 平台表加了一条「不支持 Trae」。
+
+---
+
+## 🟢 #0w issue #8：缓存命中率显示成一半 —— `inputTokens` 用了「完整 prompt」（2026-11-02）
+
+**现象**：界面会话统计显示缓存命中 **49%**，按上游原始数字算却是 **99%**。
+
+**根因**：DSH 的 `TokenUsage.inputTokens` 契约是**未缓存**那一桶 ——
+`dsh-token-meter/lib/index.js` 里 `uncachedInputTokens: usage.inputTokens`，
+聊天界面再用 `billedInputTokens = uncached + cacheRead + cacheWrite` 把缓存加回去。
+而 `normalizeUsage()` 把 OpenAI 风格的 `prompt_tokens`（**含**命中部分）原样塞进去
+⇒ `cacheRead` 被算两遍，显示值 = 真实值 / (1 + 真实值)。
+
+**改法**：按**字段来源**区分，不搞一刀切 ——
+
+| 上游风格 | 字段 | 要不要减 |
+|---|---|---|
+| OpenAI | `prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens` | **减**（`prompt_tokens` 含缓存） |
+| Anthropic | `cache_read_input_tokens` | **不减**（`input_tokens` 本来就不含缓存） |
+
+`src/core/sse.ts` 与 `src/vendor/trae/trae-sse.ts` 同口径；请求日志新增
+`inputSemantics: 'uncached'`，界面据此选分母（新记录 `input + cacheRead`，
+老记录仍用 `input`）—— 不区分的话历史数据会集体「腰斩」。
+
+**验证**：单测钉住四种形态（OpenAI / Anthropic / 冷启动无缓存 / 读到比输入还大），
+客户端用例钉住新旧两种分母。
+
+---
+
 ## 🟢 #0v GitHub issue #2–#7 批量修复（2026-10-30）
 
 同一作者连着开了 6 个 issue，逐条核对后 **5 个是真 bug、1 个是复核报告**。本次一并修掉。

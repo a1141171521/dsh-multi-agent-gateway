@@ -84,7 +84,7 @@ import {
 import { builtinAdapters } from '../lib/adapters/index.js'
 import { SKELETON_IDS } from '../lib/adapters/skeletons.js'
 // `resolveConfig`：验证「哪些平台默认露出」这类**默认值**（Trae 的隐藏就是靠它）。
-import { resolveConfig } from '../lib/config.js'
+import { resolveConfig, RETIRED_AGENTS } from '../lib/config.js'
 
 const silent = {
   debug() {},
@@ -612,6 +612,45 @@ test('normalizeUsage：缓存字段的多种命名', () => {
   assert.equal(normalizeUsage({ prompt_tokens: 1, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 7 } }).cacheReadTokens, 7)
   assert.equal(normalizeUsage({ prompt_tokens: 1, completion_tokens: 1, prompt_cache_hit_tokens: 5 }).cacheReadTokens, 5)
   assert.equal(normalizeUsage(undefined), undefined)
+})
+
+// ── issue #8：DSH 的 inputTokens 是**未缓存**那一桶 ──
+//
+// DSH 侧 `dsh-token-meter` 的映射是 `uncachedInputTokens: usage.inputTokens`，
+// 界面再用 `billedInputTokens = uncached + cacheRead + cacheWrite` 加回去。
+// OpenAI 风格的 prompt_tokens 含缓存，不减就会把 cacheRead 算两遍
+// （真实 99% 显示成 49%）。
+test('normalizeUsage（#8）：OpenAI 风格要减掉缓存，Anthropic 风格不能减', () => {
+  // ① OpenAI 风格：prompt_tokens 2468 里 2368 命中 ⇒ 未缓存 100
+  const openAi = normalizeUsage({
+    prompt_tokens: 2468,
+    completion_tokens: 16,
+    total_tokens: 2484,
+    prompt_tokens_details: { cached_tokens: 2368 },
+  })
+  assert.equal(openAi.inputTokens, 100, 'OpenAI 风格必须减掉 cacheRead')
+  assert.equal(openAi.cacheReadTokens, 2368)
+  assert.equal(openAi.totalTokens, 2484, 'totalTokens 保持上游原值（= 完整 prompt + 输出）')
+  // 减完之后恒等式成立：total - output === input + cacheRead
+  assert.equal(openAi.totalTokens - openAi.outputTokens, openAi.inputTokens + openAi.cacheReadTokens)
+
+  // ② `prompt_cache_hit_tokens` 也是 OpenAI 风格
+  const alt = normalizeUsage({ prompt_tokens: 1000, completion_tokens: 10, prompt_cache_hit_tokens: 800 })
+  assert.equal(alt.inputTokens, 200)
+  assert.equal(alt.cacheReadTokens, 800)
+
+  // ③ Anthropic 风格：input_tokens 本来就不含缓存 ⇒ 原样保留
+  const anthropic = normalizeUsage({ prompt_tokens: 2468, completion_tokens: 16, cache_read_input_tokens: 2368 })
+  assert.equal(anthropic.inputTokens, 2468, 'Anthropic 风格的 input 已不含缓存，减了就少算')
+  assert.equal(anthropic.cacheReadTokens, 2368)
+
+  // ④ 没命中：不减，也不写 cacheRead
+  const cold = normalizeUsage({ prompt_tokens: 2468, completion_tokens: 16 })
+  assert.equal(cold.inputTokens, 2468)
+  assert.equal(cold.cacheReadTokens, undefined)
+
+  // ⑤ 异常数据不出现负数
+  assert.equal(normalizeUsage({ prompt_tokens: 10, completion_tokens: 1, prompt_cache_hit_tokens: 99 }).inputTokens, 0)
 })
 
 // ───────────────────────── 时间表达式 ─────────────────────────
@@ -1256,7 +1295,7 @@ test('端到端：把适配器的 chunk 喂进宿主装配逻辑，流式正文�
 
 // ───────────────────────── 适配器 ─────────────────────────
 
-test('注册表：内置清单包含全部七个平台，且接口完整', () => {
+test('注册表：内置清单包含六个平台（Trae 已下架），且接口完整', () => {
   const adapters = builtinAdapters()
   const registry = new AdapterRegistry()
   registry.registerAll(adapters)
@@ -1264,7 +1303,6 @@ test('注册表：内置清单包含全部七个平台，且接口完整', () =>
     'opencode',
     'qoder',
     'qoder-cn',
-    'trae',
     'workbuddy',
     'workbuddy-intl',
     'raccoon',
@@ -1276,41 +1314,32 @@ test('注册表：内置清单包含全部七个平台，且接口完整', () =>
 })
 
 /**
- * ⚠️ 用户 2026-10-20 要求：「trae 没有实现，把 trae 直接隐藏掉」。
+ * ⚠️ Trae 已**下架**（2026-11-02，issue #9）。
  *
- * 注意「隐藏」与「删掉」是两件事，这条用例把**两边的边界**都钉住：
- *   - `trae` 仍然在注册表里（协议层完好，将来验证过只需改一行默认值就能放出来）；
- *   - 但它默认 `visible=false` + `enabled=false`，于是 `isAgentActive()` 为假
- *     ⇒ 不注册 provider、不进模型选择器、设置页也不露出。
+ * 演进过程：
+ *   - 2026-10-20 用户要求「trae 没有实现，把 trae 直接隐藏掉」→ 当时只是 `visible: false`；
+ *   - 2026-11-02 issue #9：用户仍然点到了「登录 Trae」按钮，报「获取授权链接失败」——
+ *     因为 `visible` 只是**默认值**，显式配置能打开，而适配器根本没有 `beginLogin`。
  *
- * ⚠️ 还要钉住「显式配置能覆盖默认值」：`visible` 是 volatile 字段，
- * 用户在 `cordis.patch.yml` 里写了 `agents.trae.visible: true` 就该显示 ——
- * 别把显式配置一起压掉（那是「默认值」与「强制值」的区别）。
+ * 所以现在改成**产品层面下架**：不在 `AGENT_ORDER`（⇒ 不注册、不进选择器、设置页不出现），
+ * 并在 `RETIRED_AGENTS` 里登记（⇒ 就算有人手工把 `visible` 打开也没用）。
+ * 适配器代码与其单测保留 —— 将来补上 OAuth 再解除。
  */
-test('Trae 默认隐藏但不删除：协议层仍在，且显式配置可覆盖', () => {
+test('Trae 已下架：不在注册表，RETIRED_AGENTS 登记，配置也默认不露出', () => {
   const ids = builtinAdapters().map((adapter) => adapter.id)
+  assert.ok(!ids.includes('trae'), 'trae 不能在注册表 —— 否则设置页会出现一个点了必然失败的入口')
+  assert.ok(RETIRED_AGENTS.includes('trae'), 'RETIRED_AGENTS 必须同步登记（两处是同一件事的两半）')
+
   const resolved = resolveConfig({}, { knownAgentIds: ids, defaultDataDir: 'x' })
+  // 不在注册表 ⇒ 连配置项都不再生成（比「生成了但默认关掉」更彻底：
+  // 用户连勾都勾不到，也就不会再点到一个必然失败的登录按钮）。
+  assert.equal(resolved.agents.trae, undefined, 'trae 不该再生成配置项')
 
-  // ① 默认隐藏：两个开关都是假的（`isAgentActive` 要求 enabled && visible）
-  assert.equal(resolved.agents.trae.visible, false, 'trae 默认必须不可见')
-  assert.equal(resolved.agents.trae.enabled, false, 'trae 默认必须不启用')
+  // 其余平台不受影响（商汤小浣熊 2026-10-27 加入，默认可见）
   const active = (config, id) => config.agents[id].enabled === true && config.agents[id].visible === true
-  assert.equal(active(resolved, 'trae'), false, 'trae 不该活跃 —— 否则会注册一个空 provider 分组')
-
-  // ② 其余平台不受影响（商汤小浣熊 2026-10-27 加入，默认可见）
   for (const id of ['opencode', 'qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
     assert.equal(active(resolved, id), true, `${id} 不该被连累`)
   }
-
-  // ③ 协议层没删：仍在注册表里，接口仍然完整
-  assert.ok(ids.includes('trae'), 'trae 必须仍在注册表 —— 隐藏≠删除')
-
-  // ④ 显式配置覆盖默认值（默认值 ≠ 强制值）
-  const forced = resolveConfig(
-    { agents: { trae: { visible: true, enabled: true } } },
-    { knownAgentIds: ids, defaultDataDir: 'x' },
-  )
-  assert.equal(active(forced, 'trae'), true, '显式写 visible/enabled 时应当重新显示')
 })
 
 test('骨架：默认全部返回「上游不支持」，而不是抛错', async () => {
@@ -2558,18 +2587,18 @@ test('buddyHeaders：五个身份头 + Bearer 一个都不能少', () => {
   assert.equal(cn['x-product'], 'CodeBuddy')
 })
 
-test('内置适配器：七个平台全部已真实现（不再有骨架）', async () => {
+test('内置适配器：六个平台全部已真实现（Trae 已下架，不再有骨架）', async () => {
   const { builtinAdapters } = await import('../lib/adapters/index.js')
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
-  // 2026-10-19 Trae 升级、2026-10-27 加入商汤小浣熊后，七个平台全部 implemented。
-  for (const id of ['opencode', 'qoder', 'qoder-cn', 'trae', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
+  // 2026-11-02 Trae 下架（issue #9：没有登录能力）后，注册表里是六个平台。
+  for (const id of ['opencode', 'qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
     assert.equal(byId.get(id)?.implemented, true, `${id} 应当已实现`)
     assert.equal(byId.get(id)?.capabilities.chat, true, `${id} 应当声明支持对话`)
   }
   assert.deepEqual(
     adapters.map((item) => item.id),
-    ['opencode', 'qoder', 'qoder-cn', 'trae', 'workbuddy', 'workbuddy-intl', 'raccoon'],
+    ['opencode', 'qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl', 'raccoon'],
   )
   // 骨架工厂仍然存在（新增平台时的起点），只是当前没有平台停在骨架状态。
   assert.deepEqual([...SKELETON_IDS], ['qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl'])

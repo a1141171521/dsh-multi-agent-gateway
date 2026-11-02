@@ -136,15 +136,34 @@ function reasoningOf(delta: Record<string, unknown> | undefined): string | undef
 /** 把 usage 归一化。 */
 export function normalizeUsage(raw: OpenAiChunk['usage']): TokenUsage | undefined {
   if (raw === undefined || raw === null) return undefined
-  
+
   const input = num(raw.prompt_tokens)
   const output = num(raw.completion_tokens)
-  const usage: TokenUsage = { inputTokens: input, outputTokens: output }
+  /**
+   * ⚠️ `inputTokens` 必须是**未缓存**那一桶（issue #8）。
+   *
+   * DSH 侧 `dsh-token-meter` 的映射是 `uncachedInputTokens: usage.inputTokens`，
+   * 聊天界面再用 `billedInputTokens = uncached + cacheRead + cacheWrite`
+   * 把缓存加回去。所以网关若把「完整 prompt」塞进 `inputTokens`，
+   * `cacheRead` 就被加了两遍：真实命中 99% 会显示成 49%
+   * （显示值 = 真实值 / (1 + 真实值)）。
+   *
+   * 两种上游风格**不能一刀切**：
+   *   - OpenAI 风格（`prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens`）：
+   *     `prompt_tokens` **含**命中部分 ⇒ 要减；
+   *   - Anthropic 风格（`cache_read_input_tokens`）：`input_tokens` 本来**不含**缓存 ⇒ 不能减。
+   */
+  const openAiCached = num(raw.prompt_tokens_details?.cached_tokens) || num(raw.prompt_cache_hit_tokens)
+  const anthropicCached = num(raw.cache_read_input_tokens)
+  const cached = openAiCached > 0 ? openAiCached : anthropicCached
+  const usage: TokenUsage = {
+    inputTokens: openAiCached > 0 ? Math.max(0, input - openAiCached) : input,
+    outputTokens: output,
+  }
   const total = num(raw.total_tokens)
   if (total > 0 || input + output > 0) usage.totalTokens = total > 0 ? total : input + output
   const reasoning = num(raw.completion_tokens_details?.reasoning_tokens)
   if (reasoning > 0) usage.reasoningTokens = reasoning
-  const cached = num(raw.prompt_tokens_details?.cached_tokens) || num(raw.prompt_cache_hit_tokens ?? raw.cache_read_input_tokens)
   if (cached > 0) usage.cacheReadTokens = cached
   const written = num(raw.cache_creation_input_tokens)
   if (written > 0) usage.cacheWriteTokens = written

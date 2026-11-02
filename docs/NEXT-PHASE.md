@@ -120,10 +120,16 @@ WorkBuddy / Qoder 的 /auth/token?state= 会被每 5 秒问一次，最长问到
 1. 授权完成后 3～5 秒内界面自己变绿；
 2. 过期后停在 expired 而不是无限轮询。
 
-### 7.3 Trae 已实现但默认隐藏
+### 7.3 Trae：已下架（2026-11-02）
 
-适配器已实现（模型目录 / 签到 / 余额 / 流式对话），但尚无真机验证，所以 `visible: false`。
-真机验证通过后加进 DEFAULT_VISIBLE_AGENTS 即可显示。
+适配器只做到协议层（模型目录 / 签到 / 余额 / 流式对话都实现过），但**没有实现登录**
+（`beginLogin` / `pollLogin` 缺失），而账号页只能走登录流程 —— 点进去必然
+「获取授权链接失败」（issue #9）。所以已整条下架：`RETIRED_AGENTS` 里登记，
+不注册 provider、设置页不出现、模型选择器没有它的分组。
+
+恢复条件：补上 OAuth（回调服务器 + ExchangeToken + GetUserInfo，参考实现
+`trae-oauth.ts` 约 32KB），并且**至少一次真机登录 + 一次真机对话**跑通。
+之后从 `RETIRED_AGENTS` 删掉、加回 `DEFAULT_VISIBLE_AGENTS` 与 `plugin.json`。
 
 ### 7.4 模板预览只有浅色
 

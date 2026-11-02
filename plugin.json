@@ -1,7 +1,7 @@
 {
   "id": "dsh-multi-agent-gateway",
   "name": "Free Token",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "main": "./lib/index.js",
   "type": "provider",
   "description": "统一多 Agent 账号管理、自动签到、额度拉取、活动任务与多账号智能路由；对 DSH 模型选择器按 Agent 分组上报模型并标注积分倍率。",
@@ -35,12 +35,6 @@
         "provider": "multiagent-qoder-cn",
         "displayName": "Qoder CN",
         "agentId": "qoder-cn",
-        "implemented": true
-      },
-      {
-        "provider": "multiagent-trae",
-        "displayName": "Trae",
-        "agentId": "trae",
         "implemented": true
       },
       {

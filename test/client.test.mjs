@@ -2188,6 +2188,46 @@ test('请求日志：缓存列显示命中率，0% 与「没有数据」必须�
   panel.dispose()
 })
 
+// issue #8：0.3.8 起 `inputTokens` 是**未缓存**桶，分母要把 cacheRead 加回去；
+// 老记录没有 `inputSemantics` 标记，那时 `inputTokens` 本身就是完整 prompt。
+// 不区分的话，历史数据会集体「腰斩」。
+test('请求日志：缓存列按 inputSemantics 区分新旧两种分母', () => {
+  const { panel } = dashboardWith({ page: 'logs' })
+  const projection = panel.projection()
+  const base = {
+    agentId: 'workbuddy',
+    agentName: 'WorkBuddy',
+    model: 'hy4-preview',
+    accountId: 'workbuddy:a',
+    ok: true,
+    durationMs: 9000,
+    outputTokens: 16,
+  }
+  const state = {
+    ...projection,
+    shell: { ...projection.shell, page: 'logs' },
+    log: {
+      status: 'ready',
+      error: null,
+      total: 2,
+      page: 1,
+      pageSize: 20,
+      entries: [
+        // 新记录：input=100 未缓存 + read=2368 ⇒ 2368/2468 = 95.9%
+        { ...base, ts: 1792477000000, inputTokens: 100, cacheReadTokens: 2368, inputSemantics: 'uncached' },
+        // 老记录：input=3511 本身是完整 prompt ⇒ 3392/3511 = 96.6%
+        { ...base, ts: 1792477001000, inputTokens: 3511, cacheReadTokens: 3392 },
+      ],
+    },
+  }
+  const html = client.DashboardHTML(state)
+
+  assert.ok(html.includes('95.9%'), '新记录分母必须是 input + cacheRead')
+  assert.ok(html.includes('96.6%'), '老记录分母必须还是 input（不能腰斩）')
+  assert.ok(html.includes('缓存读 2.4K / 计费输入 2.5K'), '新记录 title 要说清是「计费输入」')
+  panel.dispose()
+})
+
 // ───────────────── 检查更新：四态与「失败不能说成最新」 ─────────────────
 //
 // 用户报障原话：「昨天的版本发布到 git 后，检查更新仍是最新版本，说明检查更新未生效」。

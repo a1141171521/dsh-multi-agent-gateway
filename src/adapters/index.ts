@@ -38,7 +38,9 @@ const AGENT_ORDER = [
   'opencode',
   'qoder',
   'qoder-cn',
-  'trae',
+  // ⚠️ `trae` **已下架**（2026-11-02，issue #9）：适配器代码还在（`TraeAdapter` 仍可单独
+  // 实例化、单测照跑），但它没实现登录，界面上只会是一个点了必然失败的入口。
+  // `RETIRED_AGENTS`（config.ts）是同一件事的另一半，两处要一起改。
   'workbuddy',
   'workbuddy-intl',
   'raccoon',
@@ -47,8 +49,8 @@ const AGENT_ORDER = [
 /**
  * 全部内置适配器。
  *
- * 七个平台**全部真实现**（2026-10-27 加入商汤小浣熊后不再有骨架）：
- * OpenCode、Qoder（国内 / 国际）、Trae、WorkBuddy（国内 / 国际）、商汤小浣熊。
+ * 六个平台全部真实现（Trae 已下架，不在注册表里）：
+ * OpenCode、Qoder（国内 / 国际）、WorkBuddy（国内 / 国际）、商汤小浣熊。
  *
  * 骨架工厂（`builtinSkeletons()`）仍然保留 —— 它是**新增平台时的起点**
  * （`docs/EXTENDING.md` 有流程），只是当前没有平台停在骨架状态。
