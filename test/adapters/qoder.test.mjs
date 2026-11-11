@@ -103,6 +103,17 @@ const record = (credentials = { token: 'dt-fake-token', uid: 'u-1' }) => ({
   updatedAt: 0,
 })
 
+/** 静默日志器（模型目录拉取失败会 warn，单测不该刷屏）。 */
+const silentLog = { debug() {}, info() {}, warn() {}, error() {}, child() { return silentLog } }
+
+/**
+ * 「离线」上下文：`fetch` 直接抛。
+ *
+ * 模型目录改成「联网优先」之后，这些**验证兜底表内容**的用例必须固定走兜底分支；
+ * 否则会真的打上游，结果随官方目录变化而红。
+ */
+const offlineCtx = () => ({ log: silentLog, fetch: () => { throw new Error('offline') } })
+
 const silent = { debug() {}, info() {}, warn() {}, error() {}, child() { return silent } }
 
 /**
@@ -903,7 +914,7 @@ const NON_VENDOR_IDS = ['auto', 'ultimate', 'performance', 'efficient', 'smodel'
  * 用 name 更直观；但 id 是稳定键，故两个都断言（见下面两条用例）。
  */
 const VENDOR_NAMES_INTL = [
-  'Qwen3.8-Max', 'Qwen3.8-Flash', 'Qwen3.7-Max', 'Qwen3.7-Plus',
+  'Qwen3.8-Max', 'Qwen3.8-Flash', 'Qwen4-Max-Preview', 'Qwen3.7-Plus',
   'Kimi-K3', 'Kimi-K2.8-Preview',
   'GLM-5.3', 'GLM-5.3-Flash',
   'DeepSeek-V4-Pro', 'DeepSeek-Flash',
@@ -938,7 +949,7 @@ const VENDOR_IDS_CN = [
 const { QODER } = await import('../../lib/vendor/qoder/qoder-product.js')
 
 test('Qoder：国际版 getModelMetaList 不含任何档位/路由名', async () => {
-  const list = await new QoderAdapter(QODER).getModelMetaList(record(), {})
+  const list = await new QoderAdapter(QODER).getModelMetaList(record(), offlineCtx())
   const ids = list.map((meta) => meta.id)
   for (const id of NON_VENDOR_IDS) {
     assert.equal(ids.includes(id), false, `${id} 不是厂商模型，不该上报（实际列表：${ids.join(',')}）`)
@@ -951,7 +962,7 @@ test('Qoder：国际版 getModelMetaList 不含任何档位/路由名', async ()
 })
 
 test('Qoder：CN getModelMetaList 不含任何档位/路由名', async () => {
-  const list = await new QoderAdapter(QODER_CN).getModelMetaList(record(), {})
+  const list = await new QoderAdapter(QODER_CN).getModelMetaList(record(), offlineCtx())
   const ids = list.map((meta) => meta.id)
   for (const id of NON_VENDOR_IDS) {
     assert.equal(ids.includes(id), false, `${id} 不该上报（实际列表：${ids.join(',')}）`)
@@ -961,7 +972,7 @@ test('Qoder：CN getModelMetaList 不含任何档位/路由名', async () => {
 })
 
 test('Qoder：国际版保留的厂商模型一个都没少（集合相等）', async () => {
-  const list = await new QoderAdapter(QODER).getModelMetaList(record(), {})
+  const list = await new QoderAdapter(QODER).getModelMetaList(record(), offlineCtx())
   const ids = list.map((meta) => meta.id).sort()
   assert.deepEqual(
     ids,
@@ -985,7 +996,7 @@ test('Qoder：CN 保留的厂商模型一个都没少（集合相等）', async 
   // 而 `mmodel` 显示成国际版的 `MiniMax-M3`（CN 实际是 M2.7）。
   // 本轮的过滤不改变这个事实，故这里按**当前真实行为**钉住，
   // 等接线修好后应改成 14 条的期望（届时这条用例会失败并提醒改回来）。
-  const list = await new QoderAdapter(QODER_CN).getModelMetaList(record(), {})
+  const list = await new QoderAdapter(QODER_CN).getModelMetaList(record(), offlineCtx())
   const ids = list.map((meta) => meta.id).sort()
   assert.deepEqual(ids, [...VENDOR_IDS_INTL].sort(), `CN 上报的厂商模型不对：${ids.join(',')}`)
   // 档位一条都不能有
@@ -1086,7 +1097,7 @@ test('Qoder：过滤只影响上报列表，不影响其它路径（未登录仍
   const adapter = new QoderAdapter(QODER_CN)
   assert.deepEqual(await adapter.getModelMetaList(record({}), {}), [])
   // 有 token 时列表非空，且每一条都带倍率（过滤后不该出现「未知倍率」）
-  const list = await adapter.getModelMetaList(record(), {})
+  const list = await adapter.getModelMetaList(record(), offlineCtx())
   assert.ok(list.length > 5, '过滤后仍应有多个厂商模型')
   for (const meta of list) {
     assert.equal(typeof meta.multiplier, 'number', `${meta.id} 缺倍率`)
@@ -1418,4 +1429,62 @@ test('★ 指纹：对话请求头上的 UA 是官方形态，而不是 Node 默
     '★ WASM 签的 Authorization 必须原样保留',
   )
   assert.ok(Object.keys(headers).some((k) => k.toLowerCase() === 'cosy-version'), 'Cosy-Version 也要保留')
+})
+
+// ───────── 模型目录：联网优先（2026-11-11，Qwen4 不出现的根因修复） ─────────
+//
+// 以前 `getModelMetaList()` 直接返回写死的兜底表，官方新增的模型永远进不来。
+// 现在改成「拉远端目录 → 失败退回兜底表」。
+
+test('Qoder 模型目录：拉到远端就用远端的 —— Qwen4 自动出现、倍率/档位跟官方走', async () => {
+  const { QODER } = await import('../../lib/vendor/qoder/qoder-product.js')
+  const body = {
+    chat: [
+      {
+        key: 'qmodel_latest',
+        display_name: 'Qwen4-Max-Preview',
+        enable: true,
+        is_vl: true,
+        is_reasoning: false,
+        price_factor: 0.1,
+        original_price_factor: 0.5,
+        max_input_tokens: 1000000,
+        context_config: { '1M': { token_count: 1000000 }, '200K': { token_count: 200000, is_default: true } },
+        thinking_config: {
+          disabled: {},
+          enabled: { efforts: { xhigh: { is_default: true }, high: {}, low: {} }, is_default: true },
+        },
+      },
+      { key: 'auto', display_name: 'Auto', enable: true, price_factor: 0.5 },
+    ],
+  }
+  const ctx = {
+    log: silentLog,
+    fetch: async () => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }),
+  }
+  const list = await new QoderAdapter(QODER).getModelMetaList(record(), ctx)
+  const qwen4 = list.find((meta) => meta.id === 'qmodel_latest')
+  assert.ok(qwen4, '远端目录里的 Qwen4 必须出现在列表里')
+  assert.equal(qwen4.name, 'Qwen4-Max-Preview')
+  assert.equal(qwen4.multiplier, 0.1)
+  assert.equal(qwen4.contextWindow, 1000000, '上下文取 context_config 最大档，不是 max_input_tokens')
+  assert.deepEqual(qwen4.reasoningEfforts, ['low', 'high', 'xhigh', 'none'], '档位跟着目录走，且 supportsDisable 追加 none')
+  assert.equal(qwen4.defaultReasoningEffort, 'xhigh')
+  assert.equal(list.some((meta) => meta.id === 'auto'), false, '档位名（Auto）仍然不该上报')
+})
+
+test('Qoder 模型目录：拉取失败（HTTP 500）退回兜底表，选择器不能被清空', async () => {
+  const { QODER_CN } = await import('../../lib/vendor/qoder/qoder-product.js')
+  const ctx = { log: silentLog, fetch: async () => new Response('', { status: 500 }) }
+  const list = await new QoderAdapter(QODER_CN).getModelMetaList(record(), ctx)
+  assert.ok(list.length > 0, '失败也要有兜底模型')
+  assert.equal(list.find((meta) => meta.id === 'qmodel_latest')?.name, 'Qwen4-Max-Preview', '兜底表也要带 Qwen4')
+})
+
+test('parseQoderCatalog：形状不认识返回 undefined（绝不能当成「空目录」）', async () => {
+  const { parseQoderCatalog } = await import('../../lib/vendor/qoder/qoder-catalog.js')
+  assert.equal(parseQoderCatalog({}), undefined)
+  assert.equal(parseQoderCatalog({ chat: 'nope' }), undefined)
+  assert.equal(parseQoderCatalog(null), undefined)
+  assert.equal(parseQoderCatalog({ chat: [] }), undefined)
 })

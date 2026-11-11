@@ -15,28 +15,22 @@
  * 三个端点都**不需要 WASM 签名**，只要 `Bearer <token>` + `Cosy-ClientType`。
  * 这一点与模型列表端点不同 —— 早期因为只按 `/api/` 前缀找而误判「Qoder 无积分端点」。
  *
- * ## ⚠️ machine 头：参考实现说必需，**本机实测证明不必**（以实测为准）
+ * ## ⚠️ machine 头：**国际版必需**，CN 上无差别（2026-11-11 修正）
  *
  * 参考实现声称 `Cosy-MachineToken` + `Cosy-MachineType` 必需，否则服务端只回一条
- * `VIEW_DETAILS`（它的 2026-09-25 消融实验，据此专门移植了 `qoder-machine.ts`）。
+ * `VIEW_DETAILS`。本仓库 2026-10-19 只在 **CN** 上复测（结论：加不加一样，含 CLAIM_BENEFIT），
+ * 于是当时把这两个头**去掉了** —— 那是一次**以 CN 结论外推国际版**的错误。
  *
- * 本机 2026-10-19 用真实账号对 `/sash/api/v1/me/campaigns` 重做同一实验：
+ * 2026-11-11 用户报「官方客户端能领、插件说没有可领取的活动」，在国际版上重测：
  *
- * | 请求头 | 结果 |
+ * | 请求头 | `/sash/api/v1/me/campaigns` |
  * |---|---|
- * | 仅 `Cosy-ClientType: '10'` | `campaigns=2`，**含 `CLAIM_BENEFIT`** |
- * | 再加 `MachineToken` + `MachineType` | 结果**完全相同**（`campaigns=2`，含 `CLAIM_BENEFIT`） |
- * | 仅 `Cosy-ClientType: '5'` | `campaigns=0`、`showCampaign:false` |
+ * | 仅 `Cosy-ClientType: '10'` | `campaigns=1`（只有 `VIEW_DETAILS`），`claimable=false` |
+ * | 再加 `MachineToken` + `MachineType` | **`campaigns=2`**，多出 `CLAIM_BENEFIT / CLAIMABLE / 100` |
  *
- * 结论有两条，都要照做：
- *
- *   1. **`Cosy-ClientType: '10'` 是必需的**（取 `product.sashClientType`，桌面客户端
- *      身份）。用 `clientMetadata.client_type`（`'5'` = CLI 身份）会让服务端恒回
- *      `campaigns:[]` —— 这正是参考实现早先把每日领取登记成 false 的原因。
- *   2. **machine 头不要加**。它在 CN 上不改变响应，只增加失败面；而且我们
- *      `qoder-machine.ts` 产出的是**本机 `runtime-info.exe` 的身份**，与账号无关
- *      （实测该模块在本机解析出的 `machineToken` / `machineType` 都是 `undefined`，
- *      带上去等于发两个 `undefined` 头）。少一个身份来源就少一处会失效的东西。
+ * 加头后 `checkIn` 实测 `领取成功，+100 积分`，额度 300 → 400。
+ * 所以 `getJson()` 与 `claim()` 都必须走 {@link withQoderMachineHeadersAsync}；
+ * 解析不到设备身份时它会原样返回（不阻断，最坏退回「看不到可领活动」）。
  *
  * ## 余额在 `addOnQuota` 里，不在 `userQuota`
  *

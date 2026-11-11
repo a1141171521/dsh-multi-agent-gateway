@@ -395,6 +395,16 @@ export interface QoderProduct {
    * （见 `src/qoder-credits.ts` 的模块注释）。
    */
   fallbackModels: readonly QoderFallbackModel[]
+  /**
+   * 模型目录的 host（**与 `openApiBase` / `inferBase` 都不同**）。
+   *
+   * 来源：本机客户端日志 `operation=modelCatalogFetch`（2026-11-11）——
+   * 国际版打 `api3.qoder.sh`，CN 打 `gateway.qoder.com.cn`。
+   * 必须用 WASM 的 `prepareRequest` 签名；普通 Bearer 直连是 404。
+   */
+  modelListBase: string
+  /** 目录路径（WASM 会自动在前面补 `/algo`）。 */
+  modelListPath: string
 }
 
 /**
@@ -512,8 +522,11 @@ const QODER_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
   // 「上面两个没有思考档位就是关闭的意思」）。故 `efforts` 留空，
   // 由 `supportsDisable` 表达，适配器会追加 `none`（复刻客户端 `gU()`）。
   {
-    id: 'qmodel_latest', name: 'Qwen3.7-Max', contextWindow: 1_000_000, supportsImage: true, supportsThinking: false,
-    priceFactor: 0.1, originalPriceFactor: 0.5, supportsDisable: true,
+    // 2026-11-11 实测远端目录：`qmodel_latest` 已经换成 **Qwen4-Max-Preview**
+    // （`price_factor: 0.1`、`original_price_factor: 0.5`、`max_input_tokens: 1M`、
+    // `thinking_config.enabled.efforts: {xhigh,high,low}`，默认 `xhigh`）。
+    id: 'qmodel_latest', name: 'Qwen4-Max-Preview', contextWindow: 1_000_000, supportsImage: true, supportsThinking: true,
+    priceFactor: 0.1, originalPriceFactor: 0.5, efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh', supportsDisable: true,
     promotion: { active: true, discountFactor: 0.2, beforePromotionPriceFactor: 0.5, windowStart: '22:00', windowEnd: '08:00', badgeZh: '错峰 2 折' },
   },
   {
@@ -557,6 +570,8 @@ export const QODER: QoderProduct = {
   clientVersion: '1.34.0',
   defaultCredentialRef: 'QODER_ACCESS_TOKEN',
   fallbackModels: QODER_FALLBACK_MODELS,
+  modelListBase: 'https://api3.qoder.sh',
+  modelListPath: '/api/v2/model/list?Encode=1',
 }
 
 /**
@@ -650,9 +665,9 @@ const QODER_CN_FALLBACK_MODELS: readonly QoderFallbackModel[] = [
     isFree: true, priceFactor: 0, originalPriceFactor: 0.1, efforts: ['xhigh', 'low', 'medium'], defaultEffort: 'medium', supportsDisable: true,
   },
   {
-    // ⚠️ **没有 `efforts`，只有「关闭思考」**（见本表前的口径注释）。
-    id: 'qmodel_latest', name: 'Qwen3.7-Max', contextWindow: 1_000_000, supportsImage: true, supportsThinking: true,
-    priceFactor: 0.1, supportsDisable: true,
+    // 2026-11-11 实测远端目录：`qmodel_latest` 已经是 **Qwen4-Max-Preview**。
+    id: 'qmodel_latest', name: 'Qwen4-Max-Preview', contextWindow: 1_000_000, supportsImage: true, supportsThinking: true,
+    priceFactor: 0.1, originalPriceFactor: 0.5, efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh', supportsDisable: true,
     promotion: { active: true, discountFactor: 0.2, beforePromotionPriceFactor: 0.5, windowStart: '22:00', windowEnd: '08:00', badgeZh: '错峰2折' },
   },
   {
@@ -740,6 +755,8 @@ export const QODER_CN: QoderProduct = {
   clientVersion: '1.34.0',
   defaultCredentialRef: 'QODERCN_ACCESS_TOKEN',
   fallbackModels: QODER_CN_FALLBACK_MODELS,
+  modelListBase: 'https://gateway.qoder.com.cn',
+  modelListPath: '/api/v2/model/list?Encode=1',
 }
 
 /**

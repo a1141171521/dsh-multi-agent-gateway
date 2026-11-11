@@ -13,6 +13,38 @@
 
 ---
 
+## 🟢 #0aa Qoder 模型目录改成联网拉取（Qwen4 这类新模型不再缺席）（2026-11-11）
+
+**现象**：官方客户端里已经有 Qwen4，插件选择器里没有。
+
+**根因**：`QoderAdapter.getModelMetaList()` 不发任何上游请求，直接返回
+`product.fallbackModels` —— 那张表是 **2026-09-21** 从本机
+`~/.qoder/.models/{uid}/catalog-v6` 采集的 17 条 chat 模型（最新到 Qwen3.8）。
+快照之后官方新增的模型（Qwen4 = `qmodel_latest`）永远进不来。
+
+**定位过程（可复用）**：
+
+| 步骤 | 结论 |
+|---|---|
+| 读客户端日志 `~/.qoder-cn/logs/latest/qodercli.log` | 真实接口：`operation=modelCatalogFetch method=GET url=https://gateway.qoder.com.cn/api/v2/model/list`（国际版是 `https://api3.qoder.sh`） |
+| 用 `Bearer <device token>` 直连 | **404**（三个 host 都试过）—— 需要客户端签名 |
+| 从官方 SDK（`qoder-cn-agent-sdk` 的 `qoder-worker-runtime.obf.mjs`）里找到调用点 | `prepareRequest(endpoint, path, 'GET', 'auth')` → `qodercontext_prepareRequest`，WASM 会补 `/algo` 前缀 |
+| 本地 `catalog-v7` 解密 | 用 `.auth/machine_id` 解 v6/v7 都 `AES-GCM decrypt failed` ⇒ 放弃读缓存，改走接口 |
+
+**修法**：
+
+- `qoder-wasm.ts` 新增 `prepareRequest()`（复用同一个 `QoderContext`，产出带 `Cosy-*` 签名头的 GET）；
+- 新增 `vendor/qoder/qoder-catalog.ts`：解析 `{ chat: [...] }` → `QoderFallbackModel[]`
+  （上下文取 `context_config` 最大档、档位取 `thinking_config`、倍率取 `price_factor`）；
+- `QoderAdapter.getModelMetaList()` 改成「**联网优先（缓存 10 分钟）→ 失败退回兜底表**」；
+  **解析失败绝不当成空目录**（那会把选择器清空）；
+- 兜底表同步更新到当天快照：`qmodel_latest` = **Qwen4-Max-Preview**（×0.1、1M、efforts low/high/xhigh）。
+
+**真机验证（2026-11-11）**：两个产品都能拉到远端目录 ——
+`qoder` 10 个厂商模型、`qoder-cn` 11 个，`qmodel_latest → Qwen4-Max-Preview ×0.1 ctx=1M`。
+
+---
+
 ## 🟢 #0z Qoder 国际版：积分显示 0 / 签到看起来一直不生效（2026-11-02）
 
 **现象**：国际版账号的积分显示不出来；每日签到也一直没到账。
@@ -28,6 +60,28 @@ Qoder 的活动每日 **10:00（UTC+8）** 才刷新 —— 用户恰好装在�
 就会**每天都早一步**：每次都是 `coversToday:false`（「尚未刷新」），
 而 `CheckInResult.coversToday` 的文档写着「当天稍晚会自动重试」，
 **但代码里根本没有这个重试**，于是下一次是 24 小时后同一时刻，永远领不到。
+
+> **2026-11-11 追加**：本机日志证实了这一点 —— 连续三天 `00:50` 的签到都是
+> 「今天的每日活动尚未刷新」，**一次都没成功领取过**（CN 同时间却能领，说明是刷新时刻差异）。
+> 修法有两条，都已落地：
+> 1. `CheckInResult.retryAfterMs` + 宿主当天补签（见上）；
+> 2. 适配器声明 **`checkInPreferredCron = '30 10 * * *'`**，宿主在用户**没自定义过**
+>    签到时间时按它跑 —— 不依赖「补签定时器」（DSH 中途重启会丢定时器）。
+
+> **2026-11-11 再追加（用户报「点了签到还是不行」）**：
+> **真因找到了 —— 活动列表少了设备身份头。**
+>
+> | `/sash/api/v1/me/campaigns` 的请求头 | 响应 |
+> |---|---|
+> | 仅 `Bearer + Cosy-ClientType: 10`（原实现） | `campaigns=1`，只有 `VIEW_DETAILS`，`claimable=false` |
+> | 再加 `Cosy-MachineToken` + `Cosy-MachineType` | **`campaigns=2`**，多出 `CLAIM_BENEFIT / CLAIMABLE / 100` |
+>
+> 加头后 `checkIn` 实测 **`领取成功，+100 积分`，额度 300 → 400**。
+> 根因是 2026-10-19 只在 **CN** 账号上做过「machine 头加不加一样」的实验，然后外推到国际版。
+> 修法：`getJson()` / `claim()` 都走 `withQoderMachineHeadersAsync(...)`；
+> 解析不到设备身份时原样返回（不阻断）。已同步改正 `qoder-credits.ts` 顶部那段错误结论。
+>
+> 附带修复：签到成功后**立即刷新额度快照**（之前要等下一次定时拉取，用户点完看不到数字变化）。
 
 **改法**：
 

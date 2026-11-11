@@ -98,6 +98,11 @@
 > 所以从 v0.3.8 起**整条入口下架**：不注册 provider、设置页不出现、模型选择器没有它的分组。
 > 适配器代码留在仓库里，等登录流程补上再恢复。
 
+> ℹ️ **Qoder / Qoder CN 的模型列表是联网拉取的**（`GET {api3.qoder.sh | gateway.qoder.com.cn}/algo/api/v2/model/list`，
+> 用 WASM 签名，缓存 10 分钟），官方新增的模型会自动出现在选择器里。
+> 拉不到时退回**内置兜底表**（2026-11-11 快照），不会因为一次网络抖动把列表清空。
+> 细节见 [`docs/KNOWN-ISSUES.md`](docs/KNOWN-ISSUES.md) 的「Qoder 模型目录」一节。
+
 > **关于签到与活动任务**：opencode.ai 官方 Console 没有签到接口，国内反代平台则常见
 > 「签到 + 活动任务」形态。所以本插件把接口路径做成**可配置**的：填了
 > `upstream.checkInPath` / `tasksPath` 就真去调；没填就明确回报「上游没有这个接口
@@ -223,7 +228,7 @@ token / 备份泄露」。它**不是硬件密钥库** —— 能读该目录的
 
 ```powershell
 node scripts/build.mjs      # TypeScript → lib/（零依赖，用 Node 自带的类型擦除）
-npm test                    # 宿主测试 704 + 客户端契约 87 + 冒烟
+npm test                    # 宿主测试 707 + 客户端契约 87 + 冒烟
 node test/live-opencode.mjs # 真机管线：打真实 OpenCode 目录核倍率（需要联网，只读公开接口）
 ```
 
@@ -235,7 +240,7 @@ node test/live-opencode.mjs # 真机管线：打真实 OpenCode 目录核倍率�
 | 验证 | 结果 |
 |---|---|
 | `node scripts/build.mjs` | 58 个 TS 文件 → `lib/`，零不可擦除语法 |
-| 宿主测试（`npm test`） | **704/704** 通过（核心 + 适配器 + 推理档位 + 签到记账 + 额度刷新 + 日志采样 + 错误分类 + 网关指纹守卫） |
+| 宿主测试（`npm test`） | **707/707** 通过（核心 + 适配器 + 推理档位 + 签到记账 + 额度刷新 + 日志采样 + 错误分类 + 网关指纹守卫） |
 | 客户端契约测试 | **87/87** 通过（端点、描述符、volatile 路径、真 `apply(ctx)`、**无参端点零参数**、真渲染 ModelList、登录弹框五态、请求日志三态账号与失败分类、缓存命中率列） |
 | 假宿主冒烟 | 通过（provider 路由 / 5 个工具 / **模型上报策略真的改变选择器内容** / 密文落盘） |
 | **真机免费层**（`npm run test:free`，联网） | **空凭证账号 → 200 → 正文「收到」+ 思维链 + usage，全程零 key** |

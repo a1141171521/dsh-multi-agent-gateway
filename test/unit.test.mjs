@@ -2964,7 +2964,12 @@ test('Qoder：还没有账号时模型列表为空（不提前列目录）', asy
 
 test('Qoder：倍率按错峰窗口推算；「免费」只认 price_factor=0', async () => {
   const adapter = new QoderAdapter(QODER_CN)
-  const list = await adapter.getModelMetaList(qoderRecord('dt-fake-token'), {})
+  // 目录改成「联网优先」后，这条必须固定走**兜底表**分支（否则会真打上游）。
+  const offline = {
+    log: { debug() {}, info() {}, warn() {}, error() {}, child() { return offline } },
+    fetch: () => { throw new Error('offline') },
+  }
+  const list = await adapter.getModelMetaList(qoderRecord('dt-fake-token'), offline)
   assert.ok(list.length > 5, '兜底目录应当有多个模型')
   const byId = new Map(list.map((meta) => [meta.id, meta]))
   // ⚠️ 「无促销的模型直接用目录价」这条覆盖意图，**不能**再拿 `auto` 当样本 ——

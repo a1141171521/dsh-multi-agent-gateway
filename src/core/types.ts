@@ -406,6 +406,14 @@ export interface ChatResponse {
 export interface AgentCapabilities {
   /** 支持每日签到。 */
   checkIn: boolean
+  /**
+   * 签到任务的**默认执行时间**（cron），只在用户没自定义过时生效。
+   *
+   * 为什么需要：默认 `every:86400` 是从**插件启动时刻**起算的 —— 装在哪一刻就永远在哪一刻跑。
+   * Qoder 的活动每天 10:00（UTC+8）才刷新，装在 00:50 的机器就每天都是「尚未刷新」，
+   * 永远领不到。声明本字段后，未自定义的用户会按平台刷新时间跑（Qoder = 10:30）。
+   */
+  checkInPreferredCron?: string
   /** 支持额度/积分查询。 */
   quota: boolean
   /** 支持模型列表（含倍率）。 */

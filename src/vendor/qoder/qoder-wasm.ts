@@ -761,6 +761,55 @@ export class QoderEncryptedInfer {
       body: readResultString((stack, ptr) => g.exports.requestresult_body!(stack, ptr)),
     }
   }
+
+  /**
+   * 构造一个**已签名**的普通请求（GET 等），用于 `/api/v2/model/list` 这类非推理端点。
+   *
+   * 为什么不能自己拼 Bearer：模型目录端点要 `networkContract=mandatory` 的客户端身份头，
+   * 直接用 `Bearer <device token>` 打过去是 **404**（2026-11-11 本机实测，三个 host 都试过）。
+   * 官方客户端同样走 `QoderContext.prepareRequest` 签名，这里复用同一套 WASM。
+   */
+  prepareRequest(
+    endpoint: string,
+    path: string,
+    method = 'GET',
+  ): { url: string; headers: Record<string, string> } {
+    const g = this.g
+    const result = g.callPointer((stack) => {
+      const host = g.writeString(endpoint); const hostLen = g.lastLength()
+      const pathPtr = g.writeString(path); const pathLen = g.lastLength()
+      const methodPtr = g.writeString(method); const methodLen = g.lastLength()
+      const kind = g.writeString('auth'); const kindLen = g.lastLength()
+      // 最后一个是「额外头」，WASM 会按 JSON 解析 —— 必须传 `{}`，传空串会报
+      // `Invalid extra headers: EOF while parsing a value`（本机踩过）。
+      const empty = g.writeString(''); const emptyLen = g.lastLength()
+      const extra = g.writeString('{}'); const extraLen = g.lastLength()
+      g.exports.qodercontext_prepareRequest!(
+        stack, this.context,
+        host, hostLen, pathPtr, pathLen, methodPtr, methodLen, kind, kindLen,
+        empty, emptyLen, extra, extraLen,
+      )
+    })
+
+    const headerMap = g.takeObject(g.exports.requestresult_headers!(result))
+    const headers: Record<string, string> = {}
+    if (headerMap instanceof Map) {
+      for (const [k, v] of headerMap) headers[String(k)] = String(v)
+    }
+
+    let url = ''
+    const v = g.view()
+    const stack = g.exports.__wbindgen_add_to_stack_pointer!(-16)
+    try {
+      g.exports.requestresult_url!(stack, result)
+      const ptr = v.getInt32(stack + 0, true)
+      const len = v.getInt32(stack + 4, true)
+      url = ptr ? g.readString(ptr, len) : ''
+    } finally {
+      g.exports.__wbindgen_add_to_stack_pointer!(16)
+    }
+    return { url, headers }
+  }
 }
 
 /** 供测试注入/复位（导出以便单测隔离）。 */
