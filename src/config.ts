@@ -545,7 +545,7 @@ export function resolveAgentConfig(
         textOf(input?.models?.mode, '') as 'free' | 'selected' | 'all',
       )
         ? (textOf(input?.models?.mode, '') as 'free' | 'selected' | 'all')
-        : 'free',
+        : 'selected',
       selected: parseSelectedModels(textOf(input?.models?.selected, '')),
     },
     contextWindow: {

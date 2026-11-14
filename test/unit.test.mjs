@@ -3065,29 +3065,25 @@ test('Qoder：倍率按错峰窗口推算；「免费」只认 price_factor=0', 
   const byId = new Map(list.map((meta) => [meta.id, meta]))
   // ⚠️ 「无促销的模型直接用目录价」这条覆盖意图，**不能**再拿 `auto` 当样本 ——
   // `auto` 是 Qoder 的智能路由**档位**（不是厂商模型），2026-10-20 起已不上报
-  // （见 `QODER_NON_VENDOR_MODEL_IDS`）。改用厂商模型 `mmodel`（MiniMax-M3，
-  // 目录价 0.2、无 promotion），覆盖意图完全不变。
-  assert.equal(byId.get('mmodel')?.multiplier, 0.2, 'mmodel 的目录倍率是 0.2')
+  // （见 `QODER_NON_VENDOR_MODEL_IDS`）。用厂商模型 `mmodel`：
+  // 2026-11-14 实测目录价 0.1、无 promotion。
+  assert.equal(byId.get('mmodel')?.multiplier, 0.1, 'mmodel 的目录倍率是 0.1')
   assert.equal(byId.get('mmodel')?.multiplierSource, 'qoder:catalog')
-  // qfmodel 的 price_factor 是 0（合法值）→ 真免费
-  assert.equal(byId.get('qfmodel')?.multiplier, 0)
-  assert.equal(byId.get('qfmodel')?.free, true)
+  // qfmodel 2026-11-14 实测已不是免费（price_factor 0.1）—— 免费额度会变，不能钉死
+  assert.equal(byId.get('qfmodel')?.multiplier, 0.1)
+  assert.notEqual(byId.get('qfmodel')?.free, true)
   // ⚠️ 回归点 1：Qwen3.8-Max 是 `is_free: true` —— 「免费额度模型」照样扣积分，
   // **不能**标「免费」（真机报障过）。
   assert.notEqual(byId.get('qmodel_38max')?.free, true, 'is_free 不等于免费')
-  // ⚠️ 回归点 2：它的倍率是**随窗口变的**，不能直接用目录里存的折后价 0.2。
-  // 目录存 0.2 = 22:00–08:00 窗口内的价；窗口外（白天）应为原价 0.5。
-  assert.ok(
-    [0.2, 0.5].includes(byId.get('qmodel_38max')?.multiplier),
-    `Qwen3.8-Max 的倍率只可能是窗口内 0.2 或窗口外 0.5，实际 ${byId.get('qmodel_38max')?.multiplier}`,
-  )
+  // 2026-11-14 起静态表按实测 price_factor 0.5，不再叠加促销窗口（上游已不返回窗口）
+  assert.equal(byId.get('qmodel_38max')?.multiplier, 0.5, 'Qwen3.8-Max 的目录倍率是 0.5')
   // 每一条都得有倍率，界面不该再出现「未知倍率」
   for (const meta of list) {
     assert.equal(typeof meta.multiplier, 'number', `${meta.id} 缺倍率`)
   }
-  // 除 qfmodel 外不该再有别的模型被标免费
+  // 2026-11-14 实测没有任何 price_factor=0 的模型 → 不该有「免费」标记
   const freebies = list.filter((meta) => meta.free === true).map((meta) => meta.id)
-  assert.deepEqual(freebies, ['qfmodel'], `只有 price_factor=0 的才算免费，实际：${freebies.join(',')}`)
+  assert.deepEqual(freebies, [], `只有 price_factor=0 的才算免费，实际：${freebies.join(',')}`)
 })
 
 test('Qoder 错峰窗口：窗口内折后价、窗口外原价（按 UTC+8 本地推算）', async () => {

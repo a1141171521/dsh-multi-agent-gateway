@@ -750,7 +750,9 @@ test('Qoder checkIn 与 getQuota：国际版与国际版共用同一套实现（
  * 我们应该按照他的设置给出可设置的档位选择」）。
  */
 test('Qoder 模型目录：把思考档位报进 ModelMeta（不报就永远没有档位行）', async () => {
-  const adapter = new QoderAdapter(QODER_CN)
+  // 用**国际版**产品对象：这里断言的 dfmodel / qmodel_38max 档位来自国际版目录。
+  // CN 的 dfmodel 上游 is_reasoning=false，本来就不该声明思考能力（见 CN 表注释）。
+  const adapter = new QoderAdapter(QODER)
   const models = await adapter.getModelMetaList(record(), fakeCtx({}))
   const byId = new Map(models.map((m) => [m.id, m]))
 
@@ -770,13 +772,11 @@ test('Qoder 模型目录：没有 thinking_config 的模型不出档位（不编
   const adapter = new QoderAdapter(QODER_CN)
   const models = await adapter.getModelMetaList(record(), fakeCtx({}))
   const byId = new Map(models.map((m) => [m.id, m]))
-  // 实测 `mmodel`(MiniMax) 连 thinking_config 都没有 → IDE 里也显示「不支持」。
-  //
-  // ⚠️ 本条原本断言的是 `auto` / `efficient`。两个都是**档位、不是厂商模型**，
-  // 现在不再上报（见 `QODER_NON_VENDOR_MODEL_IDS`），故改钉 `mmodel` ——
-  // 它同样是「目录里没有 thinking_config」的厂商模型，**覆盖意图不变**。
-  assert.equal(byId.get('mmodel').reasoningEfforts, undefined)
-  assert.equal(byId.get('mmodel').defaultReasoningEffort, undefined)
+  // ⚠️ 2026-11-14 实测：CN 的 `mmodel` 已带 thinking_config（low/medium/high/xhigh/max），
+  // 不再适合做「无档位」样本。改用 `q37fmodel`（Qwen3.7-Flash）：目录里没有
+  // thinking_config，**覆盖意图不变** —— 不编造能力。
+  assert.equal(byId.get('q37fmodel').reasoningEfforts, undefined)
+  assert.equal(byId.get('q37fmodel').defaultReasoningEffort, undefined)
   // 档位本身仍留在底层表里，按 id 查表照样能看出「它没有档位」
   // （证明过滤没有连带改坏协议层的数据）。
   const { QODER } = await import('../../lib/vendor/qoder/qoder-product.js')
@@ -943,6 +943,7 @@ const VENDOR_IDS_CN = [
   'dmodel', 'dfmodel',
   'gmodel', 'gfmodel', 'gm51model',
   'kmodel_latest', 'kmodel',
+  'jmodel',
   'mmodel',
 ]
 
@@ -985,38 +986,27 @@ test('Qoder：国际版保留的厂商模型一个都没少（集合相等）', 
 })
 
 test('Qoder：CN 保留的厂商模型一个都没少（集合相等）', async () => {
-  // ⚠️ **注意这里断言的是 11 条，不是 CN 底层表的 14 条。**
-  //
-  // 原因是一个**已存在的接线缺陷**（不是本轮引入的，已报告给 Lead）：
-  // `src/adapters/qoder.ts` 的 `QODER_CN = { ...QODER, … }` —— 摊开的是**国际版**
-  // 产品对象，所以 `qoder-cn` 实际用的是国际版那 17 条兜底表，
-  // `vendor/qoder/qoder-product.ts` 里那份**真正的 CN 表（14 条）根本没有被用上**。
-  //
-  // 后果：CN 独有的 `q37fmodel`(Qwen3.7-Flash) 与 `gm51model`(GLM-5.2) 看不见，
-  // 而 `mmodel` 显示成国际版的 `MiniMax-M3`（CN 实际是 M2.7）。
-  // 本轮的过滤不改变这个事实，故这里按**当前真实行为**钉住，
-  // 等接线修好后应改成 14 条的期望（届时这条用例会失败并提醒改回来）。
+  // 接线修复后（0.3.12）：`qoder-cn` 用的是 vendor 里的 **CN 表**，
+  // CN 独有的 `q37fmodel` / `gm51model` 都在，`mmodel` 也是 CN 的 M2.7。
   const list = await new QoderAdapter(QODER_CN).getModelMetaList(record(), offlineCtx())
   const ids = list.map((meta) => meta.id).sort()
-  assert.deepEqual(ids, [...VENDOR_IDS_INTL].sort(), `CN 上报的厂商模型不对：${ids.join(',')}`)
+  assert.deepEqual(ids, [...VENDOR_IDS_CN].sort(), `CN 上报的厂商模型不对：${ids.join(',')}`)
   // 档位一条都不能有
   for (const id of NON_VENDOR_IDS) {
     assert.equal(ids.includes(id), false, `${id} 不该上报`)
   }
 })
 
-test('Qoder：接线缺陷的现状（CN 用的是国际版表，不是 vendor 里的 CN 表）', async () => {
-  // ⚠️ 这条**记录的是一处已知缺陷**，不是期望行为。修好接线后应当反过来断言。
-  // 详见 `src/adapters/qoder.ts` 的 `QODER_CN` 定义（`...QODER` 摊开了国际版对象）。
+test('Qoder：CN 适配器与 vendor 的 CN 表是同一份（接线已修，不再有第二份常量）', async () => {
+  // 0.3.10 缺陷报告 D-1：适配器曾用 `{ ...QODER }` 复制出第二份 CN 常量，
+  // 漏了 `modelListBase`，CN 的目录请求被签给国际版域名 `api3.qoder.sh`（恒 403）。
+  // 现在适配器直接引用 vendor 的 QODER_CN，这里钉住「同一份」。
   const { QODER_CN: VENDOR_CN } = await import('../../lib/vendor/qoder/qoder-product.js')
-  const adapterTable = QODER_CN.fallbackModels ?? []
-  const vendorTable = VENDOR_CN.fallbackModels ?? []
-  assert.equal(vendorTable.length, 14, 'vendor 的 CN 表是 14 条（实测采集）')
-  assert.equal(adapterTable.length, 17, '适配器实际用的是 17 条的国际版表 —— 这就是缺陷')
-  // CN 独有的两条现在丢失了（这正是「沿用国际版表会让菜单出问题」的反面）
-  const adapterIds = adapterTable.map((model) => model.id)
-  assert.equal(adapterIds.includes('q37fmodel'), false, 'CN 独有的 Qwen3.7-Flash 目前丢失')
-  assert.equal(adapterIds.includes('gm51model'), false, 'CN 独有的 GLM-5.2 目前丢失')
+  assert.equal(QODER_CN, VENDOR_CN, '适配器必须引用 vendor 的同一对象，而不是复制一份')
+  assert.equal(QODER_CN.modelListBase, 'https://gateway.qoder.com.cn', 'CN 目录必须走 CN 网关')
+  const adapterIds = (QODER_CN.fallbackModels ?? []).map((model) => model.id)
+  assert.equal(adapterIds.includes('q37fmodel'), true, 'CN 独有的 Qwen3.7-Flash 必须存在')
+  assert.equal(adapterIds.includes('gm51model'), true, 'CN 独有的 GLM-5.2 必须存在')
 })
 
 test('Qoder：被排除的 id **仍在底层表里**（是「不上报」不是「删掉了」）', async () => {
@@ -1041,7 +1031,7 @@ test('Qoder：被排除的 id **仍在底层表里**（是「不上报」不是�
   }
   // 两份表条数不能因为「排除」而变化（排除是过滤，不是删除）
   assert.equal((QODER.fallbackModels ?? []).length, 17, '国际版底层表仍是 17 条')
-  assert.equal((VENDOR_CN.fallbackModels ?? []).length, 14, 'vendor CN 底层表仍是 14 条')
+  assert.equal((VENDOR_CN.fallbackModels ?? []).length, 15, 'vendor CN 底层表 15 条（auto + 11 实时 + 3 旧条目）')
   // vendor CN 表里只有 auto 一条档位（另外 5 条 CN 目录本来就没有）
   const vendorCnIds = (VENDOR_CN.fallbackModels ?? []).map((model) => model.id)
   assert.deepEqual(
