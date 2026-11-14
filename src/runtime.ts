@@ -849,6 +849,17 @@ export class GatewayRuntime {
                 : config.checkIn.cron,
             accountId: account.id,
             firstRunDelayMs: (offsetBase + index * 5) * 1000,
+            /**
+             * 停机补跑：**cron 签到最怕「那一分钟进程不在」**。
+             *
+             * 2026-11-14 真实事故：Qoder 的三个账号都用 `30 10 * * *`，10:30 前后
+             * 用户在装插件、DSH 被重启，那一分钟没有任何 tick —— 三个号当天全部没签到，
+             * 而任务日志里一条记录都没有（看起来像「任务不存在」）。
+             *
+             * 12 小时窗口覆盖「白天重启一次」；当天已经领过的账号会被上游的
+             * `replayed: true` 幂等挡住，补跑不会重复发积分。
+             */
+            catchUpMs: 12 * 60 * 60_000,
             run: async () => {
               const outcome = await this.tasks.checkIn(account)
               // 定时签到同样刷新额度，界面上「今日已领」与数字才对得上。

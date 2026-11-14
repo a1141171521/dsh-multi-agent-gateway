@@ -27,7 +27,7 @@ import {
   BILLING_BUSINESS_CODE,
 } from '../lib/core/queue.js'
 import { unwrapQoderEnvelopeStream } from '../lib/vendor/qoder/qoder-envelope.js'
-import { parseSchedule, matches, isDue } from '../lib/core/scheduler.js'
+import { parseSchedule, matches, isDue, previousMatch, Scheduler } from '../lib/core/scheduler.js'
 import { AccountManager } from '../lib/core/accounts.js'
 import { AccountRouter, penaltyMsFor, RETRY_AFTER_CAP_MS, QUOTA_COOLDOWN_MS, AUTH_COOLDOWN_MS, RISK_CONTROL_COOLDOWN_MS } from '../lib/core/router.js'
 import { formatMultiplier, shouldSwitchAccount, isRetryable, selectExposedModels } from '../lib/core/types.js'
@@ -696,6 +696,97 @@ test('isDue：间隔任务与首次执行错峰', () => {
   assert.equal(isDue(schedule, 0, 6000, 5000), true)
   assert.equal(isDue(schedule, 1000, 1000 + 599_000), false)
   assert.equal(isDue(schedule, 1000, 1000 + 600_000), true)
+})
+
+/**
+ * 2026-11-14 真实事故的回归用例。
+ *
+ * Qoder 签到用 `30 10 * * *`（活动 10:00 刷新）。那天 10:30 前后 DSH 正在装插件被重启，
+ * 那一分钟没有任何 tick —— 三个 Qoder 账号当天全部没签到，任务日志里连一条记录都没有。
+ * 根因：老 `isDue` 只问「现在这一分钟命中吗」，cron 一旦错过就永远不会补。
+ */
+test('isDue：cron 错过那一分钟要补跑（否则重启一次就漏一整天签到）', () => {
+  const schedule = parseSchedule('30 10 * * *')
+  const lastRun = new Date(2026, 10, 13, 10, 30, 5).getTime() // 昨天 10:30 跑过
+  const now = new Date(2026, 10, 14, 17, 20).getTime() // 今天 17:20（重启后）
+  // 不补跑（旧行为）：永远 false —— 这就是事故形态。
+  assert.equal(isDue(schedule, lastRun, now), false)
+  // 开了补跑：最近一次该跑是今天 10:30，晚于 lastRun ⇒ 该补。
+  assert.equal(isDue(schedule, lastRun, now, undefined, 12 * 60 * 60_000), true)
+})
+
+test('isDue：补跑只补一次，当天跑过就不再重复', () => {
+  const schedule = parseSchedule('30 10 * * *')
+  const ranToday = new Date(2026, 10, 14, 10, 30, 5).getTime()
+  const now = new Date(2026, 10, 14, 17, 20).getTime()
+  assert.equal(isDue(schedule, ranToday, now, undefined, 12 * 60 * 60_000), false)
+})
+
+test('isDue：超出补跑窗口就不补（等下一个周期）', () => {
+  const schedule = parseSchedule('30 10 * * *')
+  const lastRun = new Date(2026, 10, 10, 10, 30, 5).getTime() // 4 天前
+  const now = new Date(2026, 10, 14, 17, 20).getTime()
+  // 最近一次该跑是今天 10:30，距现在 6.8 小时 < 12 小时窗口，仍应补 —— 但 lastRun 早就更旧，
+  // 所以这里同样为 true。真正要防的是「窗口外的久远错过」：把窗口设成 1 小时即不再补。
+  assert.equal(isDue(schedule, lastRun, now, undefined, 60 * 60_000), false)
+})
+
+test('isDue：启动错峰没到时不抢跑（避免重启瞬间同时打上游）', () => {
+  const schedule = parseSchedule('30 10 * * *')
+  const lastRun = new Date(2026, 10, 13, 10, 30, 5).getTime()
+  const now = new Date(2026, 10, 14, 10, 41).getTime()
+  const firstRunAt = new Date(2026, 10, 14, 10, 43).getTime()
+  assert.equal(isDue(schedule, lastRun, now, firstRunAt, 12 * 60 * 60_000), false)
+  assert.equal(isDue(schedule, lastRun, firstRunAt, firstRunAt, 12 * 60 * 60_000), true)
+})
+
+test('previousMatch：往前找最近一次命中，窗口内找不到返回 undefined', () => {
+  const schedule = parseSchedule('30 10 * * *')
+  const now = new Date(2026, 10, 14, 17, 20).getTime()
+  assert.equal(previousMatch(schedule, now, 12 * 60 * 60_000), new Date(2026, 10, 14, 10, 30).getTime())
+  // 只回看 1 小时：今天 10:30 已经过去 6.8 小时，窗口内没有命中。
+  assert.equal(previousMatch(schedule, now, 60 * 60_000), undefined)
+})
+
+test('Scheduler：重启后真的会把错过的 cron 签到补跑一次', async () => {
+  const lastRunAt = new Date(2026, 10, 13, 10, 30, 5).getTime() // 昨天跑过
+  const nowAt = new Date(2026, 10, 14, 17, 20).getTime() // 今天重启后
+  const make = (options) => {
+    const store = new Map([['checkin:qoder:x', lastRunAt]])
+    const runs = []
+    const scheduler = new Scheduler({
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      getLastRun: (key) => store.get(key) ?? 0,
+      setLastRun: (key, value) => store.set(key, value),
+      now: () => nowAt,
+      ...options,
+    })
+    scheduler.register({
+      key: 'checkin:qoder:x',
+      title: 'Qoder · 账号 · 每日签到',
+      schedule: '30 10 * * *',
+      run: async () => {
+        runs.push(nowAt)
+        return '领取成功，+100 积分'
+      },
+    })
+    return { scheduler, runs }
+  }
+
+  // 开补跑（默认 12 小时）：补一次。
+  const withCatchUp = make({})
+  const first = await withCatchUp.scheduler.runOnce()
+  assert.equal(first.length, 1)
+  assert.equal(withCatchUp.runs.length, 1)
+  // 同一分钟再 tick 不会重复跑（分钟桶去重）。
+  await withCatchUp.scheduler.runOnce()
+  assert.equal(withCatchUp.runs.length, 1)
+
+  // 关补跑（旧行为）：一次都不跑 —— 这就是 2026-11-14 的事故形态。
+  const without = make({ defaultCatchUpMs: 0 })
+  const second = await without.scheduler.runOnce()
+  assert.equal(second.length, 0)
+  assert.equal(without.runs.length, 0)
 })
 
 // ───────────────────────── 账号管理 ─────────────────────────
