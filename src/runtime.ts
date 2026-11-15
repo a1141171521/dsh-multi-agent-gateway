@@ -119,8 +119,6 @@ export function accountGateDecision(input: {
 /** 分组标题（与 `config.ts` 的 AGENT_DISPLAY_NAMES 保持一致）。 */
 const AGENT_LABELS: Record<string, string> = {
   opencode: 'OpenCode',
-  qoder: 'Qoder',
-  'qoder-cn': 'Qoder CN',
   trae: 'Trae',
   workbuddy: 'WorkBuddy',
   'workbuddy-intl': 'WorkBuddy International',
@@ -1645,8 +1643,11 @@ export class GatewayRuntime {
       logs: this.snapshotLogs(80),
       taskLog: this.taskLog(40),
       totals: {
-        accounts: this.accounts.all().length,
-        enabledAccounts: this.accounts.all().filter((account) => account.enabled).length,
+        // 已下架平台的旧账号不再计入对外 KPI（账号页/总览都看不到它们）。
+        accounts: this.accounts.all().filter((account) => !this.isRetired(account.agentId)).length,
+        enabledAccounts: this.accounts
+          .all()
+          .filter((account) => !this.isRetired(account.agentId) && account.enabled).length,
         degraded,
       },
       multiplierLegend:

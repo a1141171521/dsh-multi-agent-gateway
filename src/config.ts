@@ -53,8 +53,6 @@ export const AGENT_UPSTREAM_DEFAULTS: Record<string, Record<string, string>> = {
     pricingUrl: 'https://models.dev/api.json',
     pricingProvider: 'opencode',
   },
-  qoder: { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
-  'qoder-cn': { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
   trae: { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
   workbuddy: { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
   'workbuddy-intl': { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
@@ -75,8 +73,6 @@ export const AGENT_UPSTREAM_DEFAULTS: Record<string, Record<string, string>> = {
 /** 内置 Agent 的显示名（分组标题）。也用于「配置里没写这个 Agent」时补默认项。 */
 export const AGENT_DISPLAY_NAMES: Record<string, string> = {
   opencode: 'OpenCode',
-  qoder: 'Qoder',
-  'qoder-cn': 'Qoder CN',
   // `trae` 已下架（2026-11-02，issue #9），不再出现在任何对外清单里 —— 见 `RETIRED_AGENTS`。
   workbuddy: 'WorkBuddy',
   'workbuddy-intl': 'WorkBuddy International',
@@ -86,7 +82,8 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
 /**
  * 这一期**对外露出**的平台。
  *
- * 六个平台**全部真实现**（Trae 已于 2026-11-02 下架，见 `RETIRED_AGENTS`）。
+ * 四个平台**全部真实现**（Trae 已于 2026-11-02 下架，Qoder / Qoder CN 于
+ * 2026-11-15 永久隐藏；三者都见 `RETIRED_AGENTS`）。
  *
  * ⚠️ 这个数组只影响「**默认值**」—— 用户配置里显式写了 `visible` 就以配置为准。
  * 它与 `adapters/index.ts` 的 `AGENT_ORDER`、`client.js` 的 `AGENTS`、
@@ -96,8 +93,6 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
  */
 export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
   'opencode',
-  'qoder',
-  'qoder-cn',
   // ⚠️ `trae` 曾经只是「不在默认列表」（`visible: false`），但 issue #9 证明那样不够：
   // `visible` 只是默认值，显式配置能打开，而适配器根本没有 `beginLogin`。
   // 现在改成 `RETIRED_AGENTS` 硬下架，两处配合才是完整的。
@@ -118,17 +113,21 @@ export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
 ]
 
 /**
- * **已下架**的 Agent：不再产生任何界面入口，哪怕用户配置里写了 `visible: true`。
+ * **已下架 / 永久隐藏**的 Agent：不再产生任何界面入口，哪怕用户配置里写了
+ * `visible: true`。
  *
  * - `trae`：适配器代码留着（协议层能跑、目录/对话都实现过），但它**没有实现登录**
  *   （`beginLogin` / `pollLogin` 缺失，见 `src/adapters/trae.ts` 文件头），
  *   而账号页对每个露出的平台都画「登录」按钮 —— 点进去必然是
  *   「获取授权链接失败」，用户没法完成任何操作（issue #9）。
+ * - `qoder` / `qoder-cn`：产品决定**永久隐藏**（2026-11-15）。插件对外不再提供
+ *   Qoder 入口、不再注册 provider、不再出现在账号页/模型选择器/说明文档里；
+ *   适配器源码与单测保留在仓库内部，仅用于历史兼容，不属于对外能力。
  *
  * 所以彻底不露出：不注册 provider、设置页不出现、模型选择器没有它的分组。
- * 将来补上 OAuth 再从这里删掉，并加回 `DEFAULT_VISIBLE_AGENTS`。
+ * 将来若要恢复，再从 `DEFAULT_VISIBLE_AGENTS` 与注册表加回来。
  */
-export const RETIRED_AGENTS: readonly string[] = ['trae']
+export const RETIRED_AGENTS: readonly string[] = ['trae', 'qoder', 'qoder-cn']
 
 /** 一段定时计划的 schema（签到 / 额度共用）。 */
 const ScheduleSchema = Schema.object({
@@ -361,9 +360,12 @@ const GatewaySchema = Schema.object({
  * 插件永远起不来）。所以七个内置 Agent 在这里逐条列出 ——
  * 加一个内置 Agent 时要同时改这里和 `AGENTS`（客户端）与 `builtinAdapters()`。
  *
- * 第三方适配器（运行期注册的）走 `extraAgents`：那是个 `Schema.dict`，
- * **只能通过 `cordis.patch.yml` 写**（不做 volatile，界面不渲染），
- * 但功能上完全等价 —— 因为 YAML 补丁不经过设置页的 volatile 校验。
+ * ⚠️ **`extraAgents` 故意不写进 schema**：它是第三方适配器的 `Schema.dict(Schema.any())`，
+ * 而 DSH Go 的 plugin-config bridge 会把含裸 `any` 的 Config 整份判成
+ * `unsupported-schema` —— 手机上设置页只显示「暂不支持在这里设置」（真机报障 2026-11-15）。
+ * Schemastery 对 object 的**未知键原样保留**（实测 `Config({ extraAgents: … })`
+ * 仍能拿到该字段），所以 YAML 补丁里的 `extraAgents` 照常进 `resolveConfig`；
+ * 只是设置页不渲染它（本来也不该渲染）。
  */
 export const Config = Schema.object({
   enabled: Schema.boolean()
@@ -377,17 +379,12 @@ export const Config = Schema.object({
   gateway: GatewaySchema.description('多账号路由与并发。'),
   agents: Schema.object({
     opencode: AgentSchema.description('OpenCode'),
-    qoder: AgentSchema.description('Qoder'),
-    'qoder-cn': AgentSchema.description('Qoder CN'),
-    // `trae` 已下架（2026-11-02，issue #9）：schema 里也不再有这一键，
-    // 否则设置页仍会渲染出一个「登录 Trae」按钮。
+    // `trae` / `qoder` / `qoder-cn` 已下架（2026-11-15）：schema 里也不再有这些键，
+    // 否则设置页仍会渲染出对应按钮。
     workbuddy: AgentSchema.description('WorkBuddy'),
     'workbuddy-intl': AgentSchema.description('WorkBuddy International'),
     raccoon: AgentSchema.description('商汤小浣熊'),
-  }).description('按 Agent 的配置（固定六个分组，键就是 agentId）。'),
-  extraAgents: Schema.dict(Schema.any()).description(
-    '第三方适配器的额外配置：键是 agentId，值与该 Agent 的配置同构（只能通过 cordis.patch.yml 写）。',
-  ),
+  }).description('按 Agent 的配置（固定四个分组，键就是 agentId）。'),
 })
 
 /** 配置的 TypeScript 形状（`Schema` 的静态类型不好直接取，这里手写一份）。 */
@@ -577,20 +574,22 @@ export function resolveAgentConfig(
  * 把用户配置解析成运行期配置。
  *
  * `knownAgentIds` 是适配器注册表里的 id 全集 —— 配置里没出现过的 Agent 也会
- * 补一份默认配置（这样 UI 上永远能看到全部七个分组，而不是「配了才出现」）。
+ * 补一份默认配置（这样 UI 上永远能看到全部四个分组，而不是「配了才出现」）。
  */
 export function resolveConfig(
   input: PluginConfig | undefined,
   options: { knownAgentIds: string[]; defaultDataDir: string },
 ): ResolvedConfig {
   const raw = input ?? {}
-  // `agents` 是固定的七项；`extraAgents` 是第三方适配器的补充（YAML 专用）。
+  // `agents` 是固定的四项；`extraAgents` 是第三方适配器的补充（YAML 专用）。
   const configured: Record<string, Partial<AgentConfigInput>> = {
     ...(raw.extraAgents ?? {}),
     ...(raw.agents ?? {}),
   }
   const agents: Record<string, ResolvedAgentConfig> = {}
   const ids = new Set<string>([...options.knownAgentIds, ...Object.keys(configured)])
+  // 已下架平台可能还留在老用户的 YAML 里；这里直接跳过，别让它们重新生成配置项。
+  for (const retired of RETIRED_AGENTS) ids.delete(retired)
   for (const id of ids) {
     agents[id] = resolveAgentConfig(id, configured[id], options.knownAgentIds.includes(id))
   }

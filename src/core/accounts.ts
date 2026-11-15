@@ -123,6 +123,7 @@ export class AccountManager {
       const decoded = this.vault.open<AccountRecord[]>(raw.envelope)
       this.accounts = Array.isArray(decoded) ? decoded : []
       this.log.info(`已装载 ${this.accounts.length} 个账号`, `来自 ${this.accountsFile}`)
+      this.recoverMisflaggedRiskControl()
       return { ok: true, count: this.accounts.length }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -132,6 +133,33 @@ export class AccountManager {
       )
       this.accounts = []
       return { ok: false, count: 0, error: `账号文件解密失败：${message}` }
+    }
+  }
+
+  /**
+   * 一次性迁移：把「被 p4 风控误标为 invalid」的账号恢复成正常。
+   *
+   * v0.3.22 的 router 在连续 `risk_control` 后会 `markInvalid`，而
+   * `markInvalid` 的展示文案是「账号凭证已失效 —— 重新登录」。p4 是账号级慢队列，
+   * 凭证本身没问题，重新登录也修不好；把这种号永久踢出候选池纯属自伤。
+   *
+   * 只恢复**明确是 p4 风控队列**的条目（`lastError.kind === 'risk_control'` 且
+   * message 含 `p4 风控慢队列`），不碰真正的封号/鉴权失效。
+   */
+  private recoverMisflaggedRiskControl(): void {
+    let recovered = 0
+    for (const account of this.accounts) {
+      const health = this.state.health[account.id]
+      if (health === undefined || health.state !== 'invalid') continue
+      const error = health.lastError
+      if (error?.kind !== 'risk_control') continue
+      if (!String(error.message ?? '').includes('p4 风控慢队列')) continue
+      this.state.health[account.id] = freshHealth(account.id)
+      recovered += 1
+    }
+    if (recovered > 0) {
+      this.log.info(`已恢复 ${recovered} 个被 p4 风控误标为失效的账号`)
+      this.touchState()
     }
   }
 

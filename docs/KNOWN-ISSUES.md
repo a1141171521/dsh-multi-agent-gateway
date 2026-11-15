@@ -13,6 +13,61 @@
 
 ---
 
+## 🟢 #0ae DSH Go 设置页显示「暂不支持在这里设置」（2026-11-15，v0.3.14）
+
+**现象**：插件装进 DSH Go（手机版）后，插件设置页只显示「暂不支持在这里设置」；
+同一个包在 DSH Desktop 上登录/设置都正常。
+
+**根因**：`Config` schema 里的
+
+```ts
+extraAgents: Schema.dict(Schema.any())
+```
+
+DSH Go 的 plugin-config bridge 会遍历 `Config.toJSON()` 的引用图，`TYPES` 只允许
+object / dict / array / string / number / boolean / const / union / intersect / transform；
+**裸 `any` 只有 secret 字段才放行**，否则整份 Config 判成 `unsupported-schema`
+（`runtime/bridge/dsh-go-bridge/lib/plugin-config.js` 的 `graphOf()`），
+App 侧 `PluginConfigEntry.state = 'unsupported'` → 页面落到 `pluginConfigUnsupported`
+「暂不支持在这里设置」。
+
+**修复**：从 `Config` schema **移除 `extraAgents`**。
+Schemastery 对 object 的**未知键原样保留**（实测 `Config({ extraAgents: … })` 仍拿得到），
+所以 YAML 补丁里的 `extraAgents` 照常进 `resolveConfig`，只是设置页不渲染它 ——
+本来它就只能通过 `cordis.patch.yml` 写。
+
+**回归用例**：`test/unit.test.mjs`
+「Config schema 不含 DSH Go 不支持的裸 any」「移除 schema 的 extraAgents 后 YAML 仍能透传」。
+
+**验证**：用 DSH Go 的检查逻辑复刻扫描 `Config.toJSON()`：修复前 1 个坏节点
+（`extraAgents[inner]: type=any`），修复后 **0 个**；宿主 721/721、客户端 87/87、冒烟 ✓。
+
+**真机补充（2026-11-15，DSH Go 1.0.14 / 引擎 0.2.2-rc.1）**：
+0.3.14 装上后「暂不支持」不再出现，但 DSH Go 的原生「插件详情」里**根本没有「设置」行**
+（同页官方插件有）。桥接 `GET /dsh-go/v1/plugin-config` 对该插件返回
+`state: "active", configurable: true, writable: true`，说明不是 schema 问题，
+是 App 侧 `pluginConfigScope` 没把它列进可配置入口（App 门禁，插件侧改不了）。
+网页版「设置 → Free Token」正常（已实测）；0.3.18 起增加 dsh-go 原生面板
+`free-token` / `ft-login` / `ft-models`（placement = `features` / `session.tab` / `plugin`），
+在「全部功能 / 对话详情 → 插件 / 插件详情」里提供总览、登录、模型三个原生页面；
+账号只通过登录创建（不做手动 Token / Cookie 添加页）。
+**真机验证（DSH Go 1.0.14 / 0.3.16–0.3.19）**：桥接返回各面板 `ready: true, live: true`；
+0.3.16 时已确认「全部功能 → Free Token」可打开并显示平台表 / 刷新 / 签到。
+0.3.19 修复模型页：dsh-go 的 deferred 结果只允许 `insert / copy / toast / patch`，
+原来在 `pending.result` 里返回 `refresh` 会被判成 bad-effect，导致「正在获取模型 / 正在保存」不结束、
+列表也不会重建；现在模型列表改成数据驱动的 `list`（每行一个 `toggle` 动作），
+`load` / `save` 只回 toast，保存另加 20 秒超时。
+0.3.21 再修一层：`agentConfig().models.mode / selected` 在 DSH Go 里是 **volatile 引用对象**（`{ get() }`），
+`parseSelectedModels` 直接 `text.split` 会抛 `text.split is not a function`，导致数据生成和拉取都失败；
+新增 `textOf()` 解引用，并加 `volatile 引用对象也能读出勾选` 回归测试。
+同一版把总览的「刷新 / 立即签到 / 登录 / 模型」四个按钮移到页面顶部（原来在长账号列表下面，
+DSH Go 的面板页滚不到底，点不到）。
+
+**说明**：DSH Go 的原生表单只渲染 `Config` 里的声明式字段；账号增删、登录、模型勾选仍走
+插件的 Web 设置页（`settings.section` 整页岛，本机引擎支持）。这是预期行为，不是缺陷。
+
+---
+
 ## 🟢 #0ad WorkBuddy「Hy4 明明是免费，插件却显示倍率」（2026-11-15，v0.3.13）
 
 **现象**：用户反馈「workbuddy 中 hy4 模型明明是免费，为什么我们这里显示了倍率」。
@@ -45,171 +100,6 @@ hy4std   name=Hy4  multiplier=0.29  free=false  source=buddy:config
 **测试**：`buddy` 142/142、宿主 719/719、客户端 87/87、冒烟通过。
 
 **备注**：`hy4free` / `hy4std` 是上游的「免费档 / 标准档」两条路由，显示名都叫 `Hy4` —— 选择前看倍率即可。
-
----
-
-## 🟢 #0ac 外部缺陷报告（0.3.10）核对与修复（2026-11-14，v0.3.12）
-
-来源：用户转来的 `dsh-multi-agent-gateway-0.3.10-defect-report.md`（第三方只读核查）。
-逐条比对当前源码后：**6 条确认项全部成立**，已在本版修复/校准。
-
-| 编号 | 报告结论 | 核实 | 处理 |
-|---|---|---|---|
-| **D-1** | 国内版模型目录请求发往国际版域名 | ✅ 成立 | `src/adapters/qoder.ts` 里那份 `QODER_CN` 是 `{ ...QODER }` 副本，**漏了 `modelListBase`** → CN 目录被签给 `api3.qoder.sh`（恒 403，静默回退）。已删除副本，统一引用 `vendor/qoder/qoder-product.ts` 的唯一 `QODER_CN`（同时修正 CN 专属 `clientId` / `sashClientType` / `authBase` / 兜底表）。`qoder.ts` 保留转发导出兼容旧引用。 |
-| **D-2** | 能力说明仍称目录来自静态表 | ✅ 成立 | `notes.models` 与 `getModelMetaList()` 的过时注释改为「联网优先、失败回退」。 |
-| **D-3** | 同一模型倍率随目录来源不同 | ✅ 成立（实算 14:00 静态 ×0.5 vs 实时 ×0.1） | CN 兜底表按 **2026-11-14 真机实时目录**重写：倍率取上游 `price_factor`，**不再虚构 `promotion` 窗口**。复测 4 处差异（qmodel_latest / qfmodel / kmodel_latest / mmodel）已全部归零。 |
-| **O-1** | 静态表保留实时目录已不返回的 id | ✅ 成立 | 实时目录有 `jmodel`（Step-5-Preview ×0.3 / 1M / 4 档）→ 已补进 CN 兜底表；`qmodel` / `q37fmodel` / `gm51model` 实时未返回，**保留但注释说明**（避免用户配置里的旧勾选变成悬空引用）。 |
-| **O-2** | 排队等待超宿主上限会放弃一次重试 | ✅ 代码链路成立 | `src/llm/adapter.ts` 上报 `providerRetryAfterMs` 时截断到 `HOST_RETRY_MAX_DELAY_MS`（30s，与 `providerRetryPolicy().maxDelayMs` 同一常量），不再让上游「等 5 分钟」直接吃掉重试机会。 |
-| **O-3** | 策略声明默认 `selected`、解析回落 `free` | ✅ 成立，且是 **#1 的真正根因** | `src/config.ts` 的 `resolveAgentConfig()` 回落由 `'free'` 改为 `'selected'`。此前只改了 Schema 默认值，被这里绕过 —— 没写 `models.mode` 的平台仍会自动上报免费模型。 |
-
-**真机验证（Qoder CN 账号）**：实时目录拉到 11 个厂商模型；与兜底表比对：仅实时有 = 无，倍率不一致 = 无。
-**测试**：qoder 71/71、宿主 599/599、客户端 87/87、冒烟通过。
-**遗留**：`qmodel` / `q37fmodel` / `gm51model` 是否已下线需产品/上游确认；确认下线后再从兜底表移除。
-
----
-
-## 🟢 #0ab Qoder 签到「不生效」：cron 那一分钟进程不在，就永久漏掉一整天（2026-11-14）
-
-**现象**：用户报「Qoder 签到现在不生效」。任务日志里 **11-14 全天没有任何 Qoder 签到记录**
-（连失败都没有），而 11-12 / 11-13 都是 10:30:05 正常 +100。
-
-**定位**（三份证据对上）：
-
-| 证据 | 内容 |
-|---|---|
-| `state.json` 的 `schedule` | `checkin:qoder:qoder:qoder-账号 = 11-13 10:30:05`，**11-14 没有更新** |
-| `task-log.jsonl` | 11-14 只有 10:16:15 的 workbuddy / raccoon（`every:86400` 间隔任务），Qoder 一条没有 |
-| 手工跑一次适配器 | `checkIn` → **领取成功 +100**（600 → 700）。协议没问题，是**没被调度** |
-
-**根因**：`core/scheduler.ts` 的 `isDue()` 对 cron 只问「**现在这一分钟**命中吗」。
-Qoder 的签到用 `30 10 * * *`（活动 10:00 UTC+8 刷新，v0.3.9 引入的首选 cron）。
-11-14 10:30 前后用户正在装插件、DSH 被重启（10:31–10:34 有 pnpm 操作，10:41 出现新进程），
-那一分钟**没有任何 tick** ⇒ 当天永远不会再补。
-
-> ⚠️ 讽刺的是 `scheduler.ts` 文件头写着「上次执行时间持久化在 state.json，
-> **DSH 重启不会把当天该签到的漏掉**」—— 那句只对 `every:<秒>` 成立，对 cron 是**假承诺**。
-
-**修法**：
-
-- 新增 `previousMatch(schedule, at, lookbackMs)`：往前找最近一次命中的时刻（分钟粒度，硬上限 7 天）；
-- `isDue()` 增加 `catchUpMs`：`最近一次该跑的时刻 > lastRun` ⇒ 说明那次被停机错过了 ⇒ **补跑一次**；
-- `JobDefinition.catchUpMs` + `SchedulerOptions.defaultCatchUpMs`（默认 **12 小时**）；
-  签到 job 显式写 12 小时（`runtime.ts`），并保留启动错峰（`firstRunAt` 之前不抢跑）；
-- 只补一次、不补每个错过的周期 —— 重复领取由上游 `replayed: true` 幂等兜底。
-
-**真机验证**：修好后三个 Qoder 账号当天都补领成功，**各 +100 积分**（共 +300，与官方每日额度一致）。
-
-**回归用例**：`test/unit.test.mjs`
-「isDue：cron 错过那一分钟要补跑」「补跑只补一次」「超出补跑窗口就不补」
-「启动错峰没到时不抢跑」「Scheduler：重启后真的会把错过的 cron 签到补跑一次」。
-
----
-
-## 🟢 #0aa Qoder 模型目录改成联网拉取（Qwen4 这类新模型不再缺席）（2026-11-11）
-
-**现象**：官方客户端里已经有 Qwen4，插件选择器里没有。
-
-**根因**：`QoderAdapter.getModelMetaList()` 不发任何上游请求，直接返回
-`product.fallbackModels` —— 那张表是 **2026-09-21** 从本机
-`~/.qoder/.models/{uid}/catalog-v6` 采集的 17 条 chat 模型（最新到 Qwen3.8）。
-快照之后官方新增的模型（Qwen4 = `qmodel_latest`）永远进不来。
-
-**定位过程（可复用）**：
-
-| 步骤 | 结论 |
-|---|---|
-| 读客户端日志 `~/.qoder-cn/logs/latest/qodercli.log` | 真实接口：`operation=modelCatalogFetch method=GET url=https://gateway.qoder.com.cn/api/v2/model/list`（国际版是 `https://api3.qoder.sh`） |
-| 用 `Bearer <device token>` 直连 | **404**（三个 host 都试过）—— 需要客户端签名 |
-| 从官方 SDK（`qoder-cn-agent-sdk` 的 `qoder-worker-runtime.obf.mjs`）里找到调用点 | `prepareRequest(endpoint, path, 'GET', 'auth')` → `qodercontext_prepareRequest`，WASM 会补 `/algo` 前缀 |
-| 本地 `catalog-v7` 解密 | 用 `.auth/machine_id` 解 v6/v7 都 `AES-GCM decrypt failed` ⇒ 放弃读缓存，改走接口 |
-
-**修法**：
-
-- `qoder-wasm.ts` 新增 `prepareRequest()`（复用同一个 `QoderContext`，产出带 `Cosy-*` 签名头的 GET）；
-- 新增 `vendor/qoder/qoder-catalog.ts`：解析 `{ chat: [...] }` → `QoderFallbackModel[]`
-  （上下文取 `context_config` 最大档、档位取 `thinking_config`、倍率取 `price_factor`）；
-- `QoderAdapter.getModelMetaList()` 改成「**联网优先（缓存 10 分钟）→ 失败退回兜底表**」；
-  **解析失败绝不当成空目录**（那会把选择器清空）；
-- 兜底表同步更新到当天快照：`qmodel_latest` = **Qwen4-Max-Preview**（×0.1、1M、efforts low/high/xhigh）。
-
-**真机验证（2026-11-11）**：两个产品都能拉到远端目录 ——
-`qoder` 10 个厂商模型、`qoder-cn` 11 个，`qmodel_latest → Qwen4-Max-Preview ×0.1 ctx=1M`。
-
----
-
-## 🟢 #0z Qoder 国际版：积分显示 0 / 签到看起来一直不生效（2026-11-02）
-
-**现象**：国际版账号的积分显示不出来；每日签到也一直没到账。
-
-**根因 A（积分）**：`getQuota()` 只读 `addOnQuota.remaining`。这对外卖/试用账号是对的
-（实测 `userQuota` 恒 0），但**付费账号的月度额度在 `userQuota` 里、`addOnQuota` 可能是 0**
-—— 只看一个桶就把「有 1500 积分」显示成 0。现在改成 `qoderTotalRemaining()` 把
-`userQuota` / `addOnQuota` / `dedicatedResourcePackages` **全部相加**；
-只有单桶有余额时仍标原来源，多桶时标「全部资源包之和」。
-
-**根因 B（签到）**：签到 job 的默认 schedule 是 `every:86400`，从**插件启动时刻**起算。
-Qoder 的活动每日 **10:00（UTC+8）** 才刷新 —— 用户恰好装在一个早于 10:00 的时刻，
-就会**每天都早一步**：每次都是 `coversToday:false`（「尚未刷新」），
-而 `CheckInResult.coversToday` 的文档写着「当天稍晚会自动重试」，
-**但代码里根本没有这个重试**，于是下一次是 24 小时后同一时刻，永远领不到。
-
-> **2026-11-11 追加**：本机日志证实了这一点 —— 连续三天 `00:50` 的签到都是
-> 「今天的每日活动尚未刷新」，**一次都没成功领取过**（CN 同时间却能领，说明是刷新时刻差异）。
-> 修法有两条，都已落地：
-> 1. `CheckInResult.retryAfterMs` + 宿主当天补签（见上）；
-> 2. 适配器声明 **`checkInPreferredCron = '30 10 * * *'`**，宿主在用户**没自定义过**
->    签到时间时按它跑 —— 不依赖「补签定时器」（DSH 中途重启会丢定时器）。
-
-> **2026-11-11 再追加（用户报「点了签到还是不行」）**：
-> **真因找到了 —— 活动列表少了设备身份头。**
->
-> | `/sash/api/v1/me/campaigns` 的请求头 | 响应 |
-> |---|---|
-> | 仅 `Bearer + Cosy-ClientType: 10`（原实现） | `campaigns=1`，只有 `VIEW_DETAILS`，`claimable=false` |
-> | 再加 `Cosy-MachineToken` + `Cosy-MachineType` | **`campaigns=2`**，多出 `CLAIM_BENEFIT / CLAIMABLE / 100` |
->
-> 加头后 `checkIn` 实测 **`领取成功，+100 积分`，额度 300 → 400**。
-> 根因是 2026-10-19 只在 **CN** 账号上做过「machine 头加不加一样」的实验，然后外推到国际版。
-> 修法：`getJson()` / `claim()` 都走 `withQoderMachineHeadersAsync(...)`；
-> 解析不到设备身份时原样返回（不阻断）。已同步改正 `qoder-credits.ts` 顶部那段错误结论。
->
-> 附带修复：签到成功后**立即刷新额度快照**（之前要等下一次定时拉取，用户点完看不到数字变化）。
-
-**改法**：
-
-- `CheckInResult` 新增 `retryAfterMs`（适配器告诉宿主「什么时候补」）；
-- Qoder 在「尚未刷新」的两条分支上都给出 `10:00 + 2 分钟缓冲`（`core/time.ts` 新增
-  `msUntilUtc8Hour()`，纯 UTC+8 算术，不看本机时区）；
-- `runtime` 兑现它：同一天补一次（同一个 key 只留一个定时器，上限 12 小时，
-  `dispose()` 时清理）。补签走的是同一条 `tasks.checkIn()`，幂等由上游 `replayed` 保证。
-
-**验证**：单测钉住「两桶相加」「`retryAfterMs > 0` / 已刷新时不带」「`msUntilUtc8Hour`
-跨日」；本机国际版真机复测 `getQuota.remaining=200`、`checkIn → 今天已领取`。
-
----
-
-## 🟢 #0y Qoder / Qoder CN 只能存在一个账号：登录按标签认号，标签又永远是默认值（2026-11-02）
-
-**现象**：再登录一个 Qoder 账号，列表里还是只有一条 —— 后一个把前一个顶掉了。
-
-**根因**（两层叠在一起）：
-
-1. `runtime.persistLogin()` 只按 **label** 找已有账号，找到就 `setCredentials` 覆盖（这是「重新登录换凭证」的设计）；
-2. Qoder 的 `pollLogin()` 把 `user_name` 当标签，而**设备码响应里没有 `user_name`**
-   （`src/vendor/qoder/qoder.ts` 实测注释：四个账号的昵称全缺）⇒ 标签永远落到默认的
-   「Qoder 账号」⇒ 第二个账号必然命中第一条记录。
-
-**改法**：
-
-- `LoginPollResult` 新增 **`accountKey`**（稳定身份）。Qoder 用 `user_id`（`payload.uid`），
-  Buddy 用 `credentials.uid`（昵称可能重名，不能当身份）；
-- `persistLogin()` 改成**身份优先、标签兜底**：有 `accountKey` 就按凭证里的 `uid` / `account`
-  找；找不到再按标签找；都没有才新建；
-- 新建时标签撞名自动编号（`Qoder 账号 (2)`），不再因为 `accounts.add()` 拒绝重名而退化。
-
-**验证**：新增 3 条用例 —— Qoder 有/无 `user_name` 两种响应都要带 `accountKey`；
-真 `GatewayRuntime` 里两次不同 uid 登录必须建出两个账号（标签 `(2)`）；
-同一个 uid 再登录仍然只有一条且凭证被更新。
 
 ---
 
@@ -447,7 +337,6 @@ $env:ELECTRON_RUN_AS_NODE = '1'
 ### 根因
 
 `src/llm/adapter.ts` 的 `USAGE_DRAIN_MS` 是**全局常量 250ms**。这个值是按
-Qoder 调的 —— Qoder 的 usage 帧比 finish 晚 **17ms**，250ms 有十几倍余量。
 
 但小浣熊在网关侧要等计费算完才补这一帧，本机 8 次采样：
 
@@ -461,7 +350,6 @@ Qoder 调的 —— Qoder 的 usage 帧比 finish 晚 **17ms**，250ms 有十几
 
 ### 为什么不能直接把常量调大
 
-调到 5s 的话，Qoder 这类只晚 17ms 的平台**每一轮**收尾都要多挂最多 5 秒
 （用户看到的：字都出完了还在转圈）。这是**每一轮**的代价，不是偶发。
 
 ### 改了什么
@@ -603,13 +491,10 @@ const accountText = (id) => (id === null || id === undefined ? '免账号' : ...
 
 ```
 workbuddy-intl  => 账号: 未记录    结果: 失败 | 连接上游失败：fetch failed
-qoder           => 账号: qoder-账号 结果: 触发限流 | 上游排队中（p3 队列），约 30 秒后重试
 opencode        => 账号: 免账号    结果: 失败 | boom
-qoder-cn        => 账号: qoder-cn:主号  结果: 鉴权失效 | 凭证缺少 uid，加密通道无法签名
 ```
 
 第二条正是本次要解决的形态：以前它是「免账号 / 失败」，
-现在能直接读出「qoder-账号被限流了，等 30 秒」。
 
 ### 还差
 
@@ -829,276 +714,6 @@ DSH 0.2.1 给 `LlmAdapter` 加了两个**图片相关**的方法：
 
 ---
 
-## 🟢 #0k 六个平台的签到 / 额度 / 模型调用按参考实现对齐（2026-10-19）
-
-> 用户原话：「把我们所有平台的实现方案，均参考 dsh-our-free-model 来实现，
-> 这个是一个已经跑通的插件，可以直接参考。尤其是签到，模型调用等等」
-
-参考实现在 `E:\AIProject\DeepSeekPlugin\.scratch\dsh-our-free-model`（仓库外，MIT），
-真正源码在 `vendor/channel-pack/src/*.ts`（144 个文件）。**它把「踩过的坑和为什么」
-写在模块头注释里 —— 那是它最有价值的部分，本轮几乎所有结论都出自那些注释 + 真上游验证。**
-
-### 本轮补齐的能力（之前全是 `supported: false`）
-
-| 平台 | 签到 | 额度 | 说明 |
-|---|---|---|---|
-| Qoder / Qoder CN | ✅ 新增 | ✅ 新增 | `/sash/api/v1/me/campaigns` + `/sash/api/v2/me/usage` |
-| WorkBuddy（国内） | ✅ 新增 | ✅ 新增 | 国内有签到；国际版**没有**签到接口 |
-| WorkBuddy Intl | 按上游如实 false | ✅ 新增 | 余额两个版本都有，别因为「没签到」推断没余额 |
-| Trae | ✅ 新增 | ✅ 新增 | 从骨架升级为真实现 |
-| OpenCode | 本就是真实现 | 本就是真实现 | 官方 Console 没有签到接口（探测到才升级） |
-
-### ★ 三条与参考实现说法**不符**的实机结论（以实机为准）
-
-1. **Qoder 的 machine 头不是必需的。** 参考实现声称必须带 `Cosy-MachineToken` +
-   `Cosy-MachineType`，否则只回 1 条 `VIEW_DETAILS`。本机实测（真实账号）：
-   仅 `Cosy-ClientType: '10'` 就回 2 条含 `CLAIM_BENEFIT`；加了 machine 头结果**完全相同**。
-   ⇒ 不实现 machine 头（本机那个身份来自 `runtime-info.exe`，与账号无关，加了只增加失败面）。
-   但 `Cosy-ClientType` 必须是 `'10'`：用 `'5'` 时 `campaigns` 恒为空。
-
-2. **Qoder「回放响应不含 benefit」是错的。** 参考实现说 `replayed:true` 时不含 `benefit`。
-   本机真实响应**含**（`replayed:true` + 完整 `benefit` + 旧的 `claimedAt`）。
-   这条危险在它恰好让两个"看起来对"的写法都变错：
-   「有 benefit 就算成功」→ 每次谎报 +100；「没 benefit 就算回放」→ 本机永远不成立。
-   ⇒ **判据只能是 `replayed` 布尔字段本身。**
-
-3. **`VIEW_DETAILS` 纯展示活动也带 `claimStatus:"CLAIMED"`。**
-   所以「先按 `actionType === 'CLAIM_BENEFIT'` 过滤」是**承重的** ——
-   不先过滤，会在从没有过每日领取的账号上谎报「已领」。
-
-### 本轮修掉的真实缺陷（都不是新功能，是错的）
-
-| 缺陷 | 后果 |
-|---|---|
-| 签到幂等键用 **UTC 日**而非 UTC+8 业务日 | 每天 00:00–08:00（UTC+8）算成两天 ⇒ **跨零点重复领取** |
-| 「今天已签」被当成「今天已处理」 | Qoder 活动 10:00（UTC+8）才刷新，上午看到的 CLAIMED 属昨天 ⇒ **每天静默漏领 100 积分** |
-| 额度耗尽的冷却 30 分钟（参考 24 小时） | 空钱包账号被反复选中、反复 402 |
-| `retry-after` 没有封顶 | 上游给 12 小时就锁 12 小时，UI 分不清「在等」与「卡死」 |
-| `retry-after` 负数被 `Date.parse` 当 ISO 年份 | 抹成 0 = 「立即解除」⇒ 刚落限流的账号马上被重选，**无限空转** |
-| 思考档位选择器写死 4 档（`off` 在主流档位表上是非法值） | 用户一选就 **400**，整轮对话不可用 |
-| `reasoningEffort` 声明了却从不写进 payload | 用户选了档位，请求里**根本不带** ⇒ 静默丢弃 |
-| OpenCode 额度错误按状态码判 | `FreeUsageLimitError` 带 403 时误判成 `auth` ⇒ 报「密钥无效」而账号其实好的 |
-
-### ★ 一条新增的契约（`CheckInResult.coversToday`）
-
-「今天已领」这句话**天然有歧义**：它只说明「服务端现在认为没有可领的了」。
-在**活动按日定时刷新**的平台上，刷新前看到的「已领」属于**昨天那一轮**。
-
-修法**不是**在核心层配一张「各平台刷新时刻表」（必然漂移），而是让**看得见该平台
-刷新语义的那一层**自己回答 —— 新增 `coversToday`（缺省 `true`）与 `actionRequired`：
-
-- `coversToday === false` ⇒ 记账层**故意不记**，当天稍晚会自动重试；
-- `actionRequired === true` ⇒ 「你得先去别处操作」（如未开通每日领取），重试无用，
-  UI 必须**单独、醒目**地展示，且判的是**布尔字段**不是 message 文案。
-
-### 验证
-
-- **真上游**：Qoder CN 额度读到真值 `remaining: 858`（取自 `addOnQuota`，
-  `userQuota` 实测恒为 0 的占位）、签到正确识别「今天已领取」且**没误报 +100**、
-  对话通（`dfmodel` → 「你好」，思维链也透出）；OpenCode 免费层零凭证实测通。
-- **单测**：127（核心）+ 38（客户端）+ 227（各适配器/推理/记账）+ 冒烟，全绿。
-- ⚠️ **WorkBuddy 与 Trae 没有真上游验证**（本机没有这两家的账号）——
-  它们的解析规则只用参考实现里的**真实样本**做 fixture，尚未对过真上游。
-
-### 思考档位这条链（第二轮补齐，2026-10-19）
-
-「模型调用」不只是把请求转发出去 —— **用户能不能调思考强度**也在这条线上。
-第二轮发现并修掉了三处断点，它们各自都能让档位「看起来有、其实没用」：
-
-| 断点 | 后果 |
-|---|---|
-| 适配器从不把目录里的 `thinking_config.enabled.efforts` 报进 `ModelMeta` | 选择器里**一个档位行都没有**（参考实现把这记为用户报障） |
-| 核心层写 `payload.reasoning_effort`，Qoder 只读 `payload.reasoning` | 用户选了档位，**请求里根本不带**，静默按默认档跑 |
-| 档位行被包在 `if (meta.reasoning === true)` 里 | `is_reasoning:false` 但有档位的模型（CN 的 `performance`）**档位行被吞掉** |
-
-还有一处**保真度**问题：目录里逐条抄了官方客户端的 `is_default`（`dfmodel` 是 `max`），
-但没上报给核心层，于是核心层用启发式猜了一个 `low` —— 同一个模型在插件里「想得更少」，
-而用户完全看不出差别。现在规则是**上游声明的默认优先于启发式**。
-
-**TRAE 也有同型的两处**（第三轮补齐）：
-
-| 断点 | 后果 |
-|---|---|
-| 目录解析早读出了 `reasoning_effort_config`（连合并规则都实现了），但适配器只压成 `reasoning: true` | 档位本身**从没进过 `ModelMeta`**，选择器里没有档位行 |
-| `buildOpenAiBody` 把 `reasoning_effort` 丢掉了（注释还写着「由 DSH 下发」，但没有任何地方在下发） | 用户选了档位，**请求里根本不带** |
-
-⚠️ TRAE 的档位是**私有 wire 值**（`light` / `high` / `extra_high`），
-而 OpenAI 客户端只会说那 8 个规范名 —— 这正是 `core/reasoning.ts` 那张强度序表
-存在的理由：**网关承担翻译**，适配器如实报 wire 值，核心层负责换算。
-
-真上游验证（`.scratch/verify-effort-chain.mjs`，同一模型带档位 vs 不带）：
-
-```
-dfmodel       选择器行=[none,low,high,max]  defaultEffort=max   ← 与目录声明一致
-qmodel_38max  选择器行=[none,low,medium,xhigh]  defaultEffort=xhigh
-performance   选择器行=[none,low,medium,high,xhigh,max]  defaultEffort=medium  ← 曾被吞掉
-
-带档位   → 加密请求体 1320 字节，思维链 30 字
-不带档位 → 加密请求体 1256 字节，思维链 135 字
-（字节数不同 = 档位真的进了加密请求；思维链长度不同 = 上游真的按档位跑了）
-```
-
----
-
-## 🟡 #0i Qoder 对话报「解不出 user_id」—— uid 从没被存下来
-
-> 报障原话：现在对话还是不可以，提示「本轮运行失败 API 密钥无效」。
-> （修完 #0f 后真实报错露出来了：`token 里解不出 user_id，无法生成签名`。）
-
-### 根因
-
-Qoder 设备码登录给的是 **`dt-...` 这样的不透明设备令牌，不是 JWT**。
-而加密推理要用 `uid` 派生 `encrypt_user_info` —— 这个 `uid` **不在 token 里**，
-它在**登录响应的 `user_id` 字段**里（参考实现 `dsh-our-free-model` 的
-`parseQoderTokenPayload` 读的就是它）。
-
-我们的 `pollLogin()` 只存了 `token` / `refreshToken` / `expiresAt`，
-**把 `user_id` 丢了**；`clientFor()` 于是拿设备令牌去当 JWT 解，永远解不出 uid。
-
-> 值得记一笔：`dsh-our-free-model` 的 `ensureUid()` 在缺 uid 时**明确报错**
-> 而不是发一个必然失败的请求 —— 它的注释写着「否则服务端回
-> `Signature invalid (101)`，用户看到的是『签名错误』而非『凭证不完整』，极难定位」。
-> 我们这边是把错误露出了，但根因同样在「凭证不完整」。
-
-### 已改的地方
-
-| 文件 | 改动 |
-|---|---|
-| `src/adapters/qoder.ts` | `pollLogin()` 把响应的 `user_id` 存成 `credentials.uid`。 |
-| `src/adapters/qoder.ts` | 新增 `uidOf()`：**优先用凭证里存的 uid**，其次才尝试 JWT 解析（手工粘贴 JWT 的老路径仍然可用）。 |
-| `src/adapters/qoder.ts` | 新增 `resolveUid()`：老账号（早期版本漏存）**不用重新登录** —— 问一次不需要 WASM 签名的用量接口把 uid 补回来，并通过 `ctx.onCredentialsRefreshed` **回写**，下次直接命中。 |
-| `src/adapters/qoder.ts` | 新增 `findUserId()`：按 `userId` / `user_id` / `uid` 递归找（两个端点的形状不同）。 |
-| `test/unit.test.mjs` | +2 条：登录响应里的 `user_id` 必须存成 uid；`findUserId` 对两种真实形状都认。 |
-
-### 补 uid 用的是哪个端点（实测 2026-10-19）
-
-两个都**只认 `Bearer <device token>`，不需要 WASM 签名**，返回的 uid 一致：
-
-```
-200 https://openapi.qoder.com.cn/sash/api/v2/me/usage      → .qoderUsage.userId
-200 https://openapi.qoder.com.cn/sash/api/v1/me/campaigns  → .uid
-```
-
-真机验证（`.scratch/verify-uid-backfill.mjs`）：
-
-```
-账号 qoder-cn:qoder-cn-账号：token=dt-EXAMPLE-NOT-A-… uid=null
-  200 /sash/api/v2/me/usage → uid="00000000-0000-4000-8000-000000000001"
-回写后账号里的 uid："00000000-0000-4000-8000-000000000001"
-回写后校验：ok=true
-✓ 老账号的 uid 能靠上游补齐并回写，不需要用户重新登录
-```
-
----
-
-## 🟡 #0j Qwen3.8-Max 的倍率不对：应是 ×0.5，显示成 ×0.2
-
-> 报障原话：Qwen3.8-Max 倍率不对，正确倍率是 x0.5。
-
-### 根因
-
-`price_factor` 是**采集那一刻的生效价**，会随错峰窗口变化。`Qwen3.8-Max` 的
-`promotion` 是「22:00–08:00、4 折、原价 0.5」——目录里存的 `0.2` 是**窗口内的折后价**；
-**窗口外（白天）正确倍率是原价 ×0.5**。
-
-上一轮我把 `price_factor` 直接当倍率显示，白天就显示成了 ×0.2。
-
-### 参考实现怎么算（`dsh-our-free-model` 的 `qoderDisplayName` / `promotionActiveNow`）
-
-```
-窗口内：beforePromotionPriceFactor × discountFactor   （折后价）
-窗口外：beforePromotionPriceFactor                    （原价）
-无促销：priceFactor
-```
-
-并且**不采信目录的 `promotion.active`**（那是下发时刻的快照，客户端不重启就会过期），
-而是按 `windowStart`/`windowEnd` **本地推算**（UTC+8，支持跨零点）。
-
-### 已改的地方
-
-| 文件 | 改动 |
-|---|---|
-| `src/adapters/qoder.ts` | 新增 `promotionActiveNow()`（逐字对齐参考实现）、`isPromotionActive()`、`effectiveMultiplier()`；`getModelMetaList()` 改用 `effectiveMultiplier()`。 |
-| `src/adapters/qoder.ts` | 折扣生效时在 `description` 里写清「原价 ×0.5 → 现价 ×0.2」。 |
-| `test/unit.test.mjs` | +1 条：窗口内 0.2 / 窗口外 0.5 / 跨零点窗口 / 无促销模型不受影响。 |
-
-### 验证
-
-```
-现在 UTC+8：17:44
-Qwen3.8-Max：窗口内=false 倍率=×0.5（期望：白天窗口外 ×0.5）✓
-22:00 UTC+8 → 0.2 ；10:00 UTC+8 → 0.5
-```
-
----
-
-## 🟡 #0f 选了 Qoder 模型对话报「API 密钥无效」
-
-> 报障原话：我选择了 Qoder CN 的 deepseek 模型保存后，使用此模型进行对话，提示「本轮运行失败 API 密钥无效」。
-
-### 根因（两处，缺一不可）
-
-1. **账号的「对话」开关是关的**。`requests.jsonl` 里两条记录写着
-   `「qoder-cn」下没有可用账号`。查账号文件：那个账号 `routeChat: false`，
-   而 `accounts.routable()` 的判据是 `routeChat !== false` → 直接被排除在对话路由之外。
-2. **错误被归成 `auth`**，DSH 把 `code === 'AUTH'` 直接渲染成「**API 密钥无效**」
-   （`dsh-client-ui-chat` 的 `message.failure.auth`）—— 用户明明刚登录成功，
-   却被指向「密钥」这个完全错误的方向。
-
-### 为什么「对话」开关会变成关的
-
-`publicAccount()` 原来把 `routeChat` **原样透传**：登录新建的账号这个字段是
-`undefined`，界面 `toggle('对话', 'routeChat', account.routeChat)` 判的是
-`on === true` → **画成「关」**。
-
-但路由的真实语义是 `!== false` → **参与对话**。
-
-> 界面显示的正好是真实行为的**反面**。用户看到「对话」是关的，本能地去点它 ——
-> 点一下把 `undefined` 写成 `true`（其实没变），再点一下写成 `false`（真关上了）。
-> 于是「本来能用」变成「不能用」，而且报错还说成密钥无效。
-
-### 已改的地方
-
-| 文件 | 改动 |
-|---|---|
-| `src/runtime.ts` | `publicAccount()` 里三个开关全部返回**生效值**：`routeChat: record.routeChat !== false`、`autoCheckIn: tasks.checkInEnabledFor(record)`、`autoTasks: tasks.enabledFor(record)`。界面从此和路由同口径。 |
-| `src/core/router.ts` | 新增 `describeNoCandidate()`：按现状分情况给话术（还没有账号 / 全被停用 / 对话开关是关的 / 凭证失效 / 已无其它号可换），每种都点名去哪儿点哪个开关。 |
-| `src/core/router.ts` | 归类 `auth` → **`unsupported`**：配置没就绪不是凭证无效，DSH 会原样显示我们的话术而不是「API 密钥无效」。 |
-| `test/unit.test.mjs` | +3 条：对话开关关掉时的归类与话术、停用/失效各自的话术、账号快照给生效值。 |
-
-### 验证（真机已过）
-
-`.scratch/verify-round3.mjs`（读**真实账号文件** + 真实上游）：
-
-```
-账号文件：解密成功，共 1 个
-  - qoder-cn / Qoder CN 账号：routeChat 存储=true → 生效=true
-qoder-cn 对话候选：1 个 qoder-cn:qoder-cn-账号
-「有账号但停用」的结论：kind=unsupported
-  message=「qoder-cn」的 1 个账号都被停用了 —— 到「账号」页重新启用
-```
-
----
-
-## 🟡 #0g Qwen3.8-Max 被标成「免费」
-
-> 报障原话：Qoder CN 账户添加进来以后，为什么 Qwen3.8-Max 模型也显示免费。
-
-**根因**：把目录里的 `is_free` 直接当成「免费」用了。
-
-`is_free` 的真实含义是「**免费额度模型**」—— 它**照样按倍率扣积分**，只是额度由免费档供给。
-真正零成本的只有 `qfmodel`（Qwen3.8-Flash，`price_factor: 0`）。
-
-**已改**：`src/adapters/qoder.ts` 的免费判据改成**只有 `multiplier === 0`**；
-`is_free` 的信息不丢，写进 `description`（「免费额度模型（仍按倍率扣积分）」）。
-
-**验证**：Qoder CN 17 个模型里只有 `qfmodel(×0)` 标免费，且 17 个模型**全都有倍率**。
-
-> ⚠️ 本条当时写的「`Qwen3.8-Max` 该显示 `×0.2`」是**错的**（那是窗口内折后价）——
-> 正确倍率随错峰窗口变化，白天是 `×0.5`。见 **#0j**。
-
----
-
 ## 🟡 #0h 打开浏览器后弹框偏移太厉害
 
 > 报障原话：浏览器网址打开后，弹框位置偏移太厉害。
@@ -1184,33 +799,27 @@ fiber 的祖先 —— 也就是根 div。这对 `click`、`input` 没问题（�
 
 ## 🟡 #0c 没登录就把模型列出来，倍率全是「未知倍率」
 
-> 报障原话：为什么 Qoder 等平台，还没登录账号就拉取到了模型，但是倍率是未知呢？太不友好了。
 
 ### 根因
 
 两件事叠在一起：
 
-1. **目录提前可见**。Qoder / WorkBuddy 的 `getModelMetaList()` 用的是**产品级兜底目录**
    （内置在插件里的 17 / 11 条），跟账号无关；而 `runtime.modelsOf()` 在没有账号时会
    拿一个**匿名占位记录**去调适配器 —— 于是没登录也照样拉出一张表。
 2. **倍率没人填**。两个适配器返回 `ModelMeta` 时都没写 `multiplier`，
-   界面显示的就是「未知倍率」。Qoder 的兜底目录里其实**有** `price_factor`（倍率）
    和 `is_free`，只是没用上。
 
 ### 已改的地方
 
 | 文件 | 改动 |
 |---|---|
-| `src/adapters/qoder.ts` | token 为空（= 没登录）直接返回 `[]`；有 token 时用目录的 `price_factor` 当倍率、`is_free` / `price_factor === 0` 标免费，`multiplierSource: 'qoder:catalog'`。 |
 | `src/adapters/buddy.ts` | 一样：token 为空直接返回 `[]`（登录前一个都调不动）。 |
 | `client/client.js` | 新增 `needsAccountFor()`：非免账号平台且没有账号时，模型卡片只给「先登录」引导（不拉、不列、不显示「拉取模型」）；`loadModelsIfNeeded()` 跳过这类平台，并把**账号数**放进防抖 key —— 登录成功后自动重拉。 |
-| `test/unit.test.mjs` | +3 条：Qoder 没 token 返回空、有 token 时倍率与免费标记正确、WorkBuddy 没 token 返回空。 |
 | `test/client.test.mjs` | +1 条：没登录的平台渲染「登录后自动拉取」引导，不出现模型行 / 测一次 / 拉取模型。 |
 
 ### 验证
 
 1. **重启 DSH**（宿主侧适配器改了）；
-2. 设置 → Free Token → **账号** → 切到 Qoder / WorkBuddy：
    模型卡片显示「**未登录 · 登录后自动拉取**」，没有模型行、没有「拉取模型」按钮；
 3. 登录（或给账号填 token）后：模型自动出现，倍率是 `×0.5` / `×0.08` / `免费` 这种，
    不再是「未知倍率」。
@@ -1267,7 +876,6 @@ fiber 的祖先 —— 也就是根 div。这对 `click`、`input` 没问题（�
 
 从上到下一条线，每块之间 14px：
 
-1. **标题**：`● 登录 Qoder CN` + 平台类型标签 + 右上 ✕；
 2. **引导语**：一句话说清「在浏览器里完成登录，本窗口自动检查」；
 3. **步骤**：两条，圆圈 + 竖连接线，完成的那步变绿勾；
 4. **设备码**（只有设备码登录才有）：单独一块、16px 等宽大字 + 独立「复制」按钮；
@@ -1305,7 +913,6 @@ fiber 的祖先 —— 也就是根 div。这对 `click`、`input` 没问题（�
 4. 点「在浏览器打开」后，弹框应**左移**，不再压在浏览器窗口上。
 
 > 几何自检（预览页 `preview/login-*.html`，用浏览器量到的真实盒子）：
-> 弹框 522px、主按钮 520×38、进度条 492px、无横向溢出、两步、Qoder 无设备码块。
 
 ---
 
@@ -1321,7 +928,6 @@ fiber 的祖先 —— 也就是根 div。这对 `click`、`input` 没问题（�
 
 ### 现象
 
-- DSH 的模型选择器里出现 OpenCode 之外的平台模型（WorkBuddy / Qoder / 国际版的免费模型）；
 - 插件设置页「账号」里这些平台却显示 `已勾选 0 / 共 10` —— 界面和下拉对不上；
 - 「总览」KPI 的数字比下拉里实际能看到的条数多。
 
@@ -1349,12 +955,10 @@ fiber 的祖先 —— 也就是根 div。这对 `click`、`input` 没问题（�
 1. **重启 DSH**（不是刷新页面）。schema 默认值在宿主进程启动时解析，
    刷新页面只重载 client 半边，拿不到新默认值。
 2. 设置 → 插件 → Free Token → **账号**。没配过 `models` 的平台
-   （Qoder / WorkBuddy / WorkBuddy 国际版）应显示 `已勾选 0 / 共 N`。
 3. 回对话框展开模型下拉：**只应出现 OpenCode 已保存的那两个** ——
    `deepseek-v4.1-flash-free`、`glm-5.3-flash-free`。
 
 > 参考：这份配置在 `~/.dsh/profiles/desktop/cordis.patch.yml`，当前只有
-> `opencode.models`（`mode: selected` + 两个模型）和 `qoder.tasks.enabled`，
 > 其它平台**没有任何 `models` 块** —— 所以默认值就是唯一的开关。
 
 ### 如果重启后还复现，按这个顺序查
@@ -1398,8 +1002,6 @@ fiber 的祖先 —— 也就是根 div。这对 `click`、`input` 没问题（�
 
 ```
 opencode         账号=0  活跃=true  进选择器=true     ← 这个是对的（免账号通道）
-qoder            账号=0  活跃=true  进选择器=true     ← ✗
-qoder-cn         账号=0  活跃=true  进选择器=true     ← ✗
 workbuddy        账号=0  活跃=true  进选择器=true     ← ✗
 workbuddy-intl   账号=0  活跃=true  进选择器=true     ← ✗
 ```
@@ -1477,7 +1079,6 @@ DSH 的下拉**只在收到 `llm/adapters-updated` 时**才重读，而那个事
 
 ## 🟢 #0r WorkBuddy 的思考档位：19 个模型被我们吃掉（2026-10-20，已修并真机验证）
 
-> 用户问：「为什么 workbuddy 的 deepseek 模型不能调整思考等级呢？ qoder 的就可以呢」
 
 **答案是两件事叠在一起**：一个是我们的 bug（影响 **19 个**模型），
 一个是用户恰好试到了上游**本来就锁死单档**的那两条。
@@ -1492,7 +1093,6 @@ if (reasoningEffortsForDeclared(declared).length > 0) { out.reasoning = … }
 而 `src/adapters/buddy.ts` **从头到尾没设置过 `reasoningEfforts`**
 （它只设过 `reasoning: true`，那只表示「会吐思维链」，**不是档位列表**）。
 
-对比 Qoder：`qoderEffortsOf()` 报了它 ⇒ 有档位行。
 **所以这不是上游差异，是我们漏了这个字段。**
 
 ### 上游其实**有**档位信息（Lead 真打 `/v3/config`，HTTP 200）
@@ -1514,7 +1114,6 @@ if (reasoningEffortsForDeclared(declared).length > 0) { out.reasoning = … }
 ⇒ **没有 `supportedEfforts` 就必须继续没有档位行。**
 给它编一组就是**谎报能力**：用户选了、上游 400，而他无从知道是插件编的。
 
-（Qoder 的 DeepSeek 有 4 档含「关闭」，是因为 Qoder 目录**下发了** `efforts`
 —— 同一模型在不同平台能力不同，属正常。）
 
 ### 请求侧的两条实测结论（照参考实现 `buddy-adapter.ts:1395-1418`）
@@ -1666,261 +1265,6 @@ hy4-preview              credits="x0.29"
 
 ---
 
-## 🟡 #0p 隐藏 Trae / 排除非厂商模型 / WorkBuddy 登录（2026-10-20）
-
-> 用户原话：「1. Sonus、Auto这些不是厂商的模型，直接排除掉
-> 2. workbuddy授权登录后，并没有加入账号进来 WorkBuddy International也是同样的问题
-> 3. trae没有实现，把trae直接隐藏掉」
-
-### ① Trae 隐藏（✅ 已改）
-
-- `src/config.ts` 的 `DEFAULT_VISIBLE_AGENTS` 去掉 `'trae'`。
-- **隐藏 ≠ 删除**：`TraeAdapter` 仍在注册表里、`IMPLEMENTED_IDS` 里也仍有它，
-  只是默认 `visible=false` + `enabled=false`，于是 `isAgentActive()` 为假
-  ⇒ 不注册 provider、不进模型选择器、设置页不露出。将来真机验证过，
-  把 `'trae'` 加回那一行即可。
-- `visible` 是 volatile 字段，**显式配置优先于默认值** ——
-  用户若在 `cordis.patch.yml` 里写了 `agents.trae.visible: true` 仍会显示
-  （「默认值」与「强制值」是两件事）。已用测试钉住这条边界。
-- 验证：`.scratch/verify-trae-hidden.mjs` 14/14；`test/unit.test.mjs` 新增一条回归
-  （同时钉「默认隐藏」「其余 5 个不受连累」「协议层仍在」「显式配置可覆盖」）。
-
-### ② 排除非厂商模型（✅ 已改）
-
-- 排除了 6 条：`auto`(Auto)、`ultimate`(Ultimate)、`performance`(Performance)、
-  `efficient`(Efficient)、`smodel`(Sonus)、`cmodel`(Cantus)。
-  这些是 Qoder 自己的**档位 / 路由名**，不是厂商模型。
-- **依据是官方的，不是靠名字猜的**：Qoder 官方文档把两者分成两张表，
-  标题原文就是「Choose a **tier**」与「Select a specific model」，
-  且官方档位倍率与本表 `priceFactor` **逐条精确命中**
-  （Auto ~0.5×/0.5、Ultimate ~2.0×/2、Fast 原 Performance 1.1×/1.1、Efficient ~0.3×/0.3）。
-  另有官方公告《Qoder Tier Upgrade: Performance Becomes Fast》，
-  正文写明 *"A tier lets Qoder **route by policy**"* —— 路由语义，不是具体模型。
-- **实现是「不上报」而不是「删除」**：新增 `QODER_NON_VENDOR_MODEL_IDS` +
-  `isVendorModel()`，在 `getModelMetaList()` 里一行 `.filter()`。
-  底层条目一条没删（协议层照旧认识它们），
-  按 id 查表的 `effectiveMultiplier` / `qoderEffortsOf` 对 6 个 id 仍正常
-  —— 否则「用户以前勾选过 `smodel`」会变成**悬空引用**。
-- 选常量集合而非逐条加标记，是因为**未登记 id 默认放行**：
-  将来上游新增厂商模型会默认显示，而不是被静默隐藏（隐藏新模型用户根本发现不了）。
-- 验证：两个产品现在都恰好上报 **11 条厂商模型**、零档位泄漏
-  （`.scratch/probe-picker-ids.mjs`）；`test/adapters/qoder.test.mjs` 42 → 51 条。
-
-### ③ WorkBuddy 登录（🟡 buddy-dev 在处理）
-
-- **登录是四步，我们只做了两步**。参考实现 `runBuddyLoginFlow`：
-  `fetchAuthState → decorateLoginUrl → loopGetToken → getAccount → buildCredential`，
-  我们缺 `decorateLoginUrl` 与 `getAccount`。
-  - `getAccount`（参考 `buddy-oauth.ts:231-290`）：
-    `GET {endpoint}/v2/plugin/login/account?state=<state>` ——
-    **账号信息（uid / 企业 / 域）在这一步才拿到**。
-  - `decorateLoginUrl`：国际版必须给登录 URL 追加 `version` + `loginSessionId`，
-    国内版不追加；**只追加参数、不得重建 URL**。
-    我们全仓没有这个逻辑 ⇒ 极可能就是「授权完仍是 pending」的直接原因。
-- ⚠️ **国内版在本机打不通**（实测）：`copilot.tencent.com` 的 TLS 握手失败
-  （`ERR_SSL_PACKET_LENGTH_TOO_LONG`；`curl.exe` 同样失败 `SEC_E_INVALID_TOKEN`）。
-  该域名被解析到 `123.6.x` 的 `share.dnse5.com` ——
-  **本机网络 / DNS 劫持，不是我们的 bug，不要去「修」它**。国内版只能单测。
-  国际版 `auth/state` 实测可用（HTTP 200）。
-- ⚠️ 上游用 **`HTTP 200 + body.code`** 报「还没好」：
-  `{"code":11217,"msg":"11217:login ing..."}`。
-  现有代码只在**非 200** 时读 `code === 11217`，靠 `unwrapData` 返回 null
-  这个**副作用**恰好判对 —— **行为对但很脆**，已要求改成显式判 `body.code`。
-
-### ④ ★ 顺带发现一个既有接线缺陷（未修，待用户决定）
-
-`src/adapters/qoder.ts` 的 `QODER_CN = { ...QODER, … }` 摊开的是**国际版**产品对象，
-所以 **`qoder-cn` 实际用的是国际版那 17 条表**，`vendor/qoder/qoder-product.ts` 里
-那份**真正的 CN 表（14 条）从来没被用上**。
-
-Lead 独立复核（读构建产物）：
-```
-vendor 国际版表条数: 17
-vendor CN 表条数   : 14
-适配器 QODER_CN 实际用的表条数: 17
-适配器 CN 用的是不是国际版那份？ true
-CN 独有、国际版没有的 id: [ 'q37fmodel', 'gm51model' ]
-```
-
-后果：CN 独有的 `q37fmodel`(Qwen3.7-Flash) 与 `gm51model`(GLM-5.2) 用户**看不到**；
-`mmodel` 显示成国际版的 **MiniMax-M3**，而 CN 实测是 **MiniMax-M2.7**；
-两个产品上报的列表**逐条相同**（各 11 条）—— 这就是最直接的证据。
-
-**没有擅自修**：修它会**改变用户可见的模型列表**（CN 多出 2 条、`mmodel` 改名），
-属于产品决策，等用户拍板。
-
----
-
-## 🟢 #0o 请求日志缺「业务路由字段」+ 日志显示上游目录 key（2026-10-20，已修并真机验证）
-
-> 用户原话（同时纠正了上一轮的误判）：
-> 「1. 请求日志的模型名全部都是 'qfmodel'，并不是真实选中的模型名称。
-> 2. **上游没问题，我在 Qoder CN 客户端中使用这两个模型就没问题**」
-
-### ★ 用户是对的，我上一轮判断错了
-
-上一轮我把 `qfmodel` / `dfmodel` 的 `[FAIL]…Execution failed` 归因为
-**「这两个模型在上游本身就是坏的」**（#0n 的「遗留」一节就是这么写的）。
-**这个结论是错的。** 用户用官方客户端实测这两个模型完全正常，
-而抓包与源码都指向同一个被漏掉的字段。
-
-**真因：请求体缺 `business`。**
-
-服务端按 `business.type` 选路由池（源码 `MPi(A) { return A === 'sec_scan' ? 'security' : 'default' }`），
-**缺字段会走异常分支** —— 把请求路由到故障节点 `oa_qwen-plus-2025-04-28`，
-回 `[FAIL]node:… msg:Execution failed`。
-
-三个「极易误判成上游故障」的假象：
-
-| 假象 | 真相 |
-|---|---|
-| 报错里的节点是 **`qwen-plus`**，与我们发的 `qfmodel` 对不上 | 那正是「**被路由到了别的节点**」的指纹，不是「这个模型坏了」 |
-| 只有 `qfmodel` / `dfmodel` 踩中，`auto` / `qmodel_38max` 恰好正常 | 换池路由对**部分模型**恰好无害，于是看起来像个别模型的服务端故障 |
-| 官方 IDE / 客户端里同一模型完全正常 | 官方客户端**带了** `business`，我们没带 |
-
-⚠️ 参考实现的注释里**早就写明了这一条**，而且连现象描述都一样
-（「`qfmodel` 曾因此被误判为『服务端故障』（而 IDE 里同一模型完全正常）」）。
-我们移植时漏了这个字段 —— **「上游报错」不等于「上游有问题」，
-先确认自己发的东西和官方客户端一致。**
-
-**修法**：`prepareInfer({ …, business: { type: 'agent' } })`（与参考实现一致）。
-一行修复，`qfmodel` / `dfmodel` / `auto` 三个模型真机全部出正文。
-
-### 缺陷 B：日志显示的是上游目录 key，不是用户看到的名字
-
-- **用户看到**：选择器里写着 `Qwen3.8-Flash`，日志里却全是 `qfmodel`。
-- **真相**：记录**没错** —— `qfmodel` 就是目录 key、也正是发上游的值。
-  问题是它**在界面上不可见**，两套词汇对不上，用户自然认为记错了。
-  （已验证：17 个模型的 id 全部唯一、`encode/decode` 往返一致、
-  日志忠实记录 DSH 传进来的值 —— 所以这不是「记错了」，是「读不懂」。）
-- **修法**：采样**同时记两个字段** ——
-  `model`（目录 key，排查时看的仍然是它）+ `modelName`（展示名，与选择器一致）；
-  界面优先显示 `modelName`，把 key 放进 `title`；
-  取不到展示名时**不写**这个键、退回显示 id —— **绝不拿 id 冒充名字**。
-
-### 验证
-
-| 项 | 结果 |
-|---|---|
-| `qoder-cn/qfmodel` 真机 | ✅ 出正文「你好」（修前是 `Execution failed`） |
-| `qoder-cn/dfmodel` 真机 | ✅ 出正文 |
-| `qoder-cn/auto` 真机 | ✅ 出正文（没被改坏） |
-| 变量对照（`.scratch/probe-qfmodel-vars.mjs`） | ✅ 加 `business` 前后 8 个组合全部由 ✗ 转 ✓ |
-| 日志 id ↔ 展示名 | ✅ `.scratch/probe-logged-model.mjs` `modelName=Qwen3.8-Flash` |
-| 选择器 id 唯一性与往返 | ✅ 17/17 唯一、`encode→decode→encode` 全部一致 |
-| 全量回归 | ✅ **387 宿主 + 63 客户端 + 冒烟** |
-
-### 一条方法教训
-
-**「上游报错」≠「上游有问题」。** 判断前必须先证明
-「我们发的东西与官方客户端一致」。本轮两个假象（节点名对不上、只有部分模型失败）
-都被我当成了「上游故障」的证据，其实它们恰恰是「我们漏了字段」的证据。
-**参考实现注释里已经写过的坑，移植时要逐条对照，不能只抄正常路径。**
-
----
-
-## 🔴 #0n Qoder CN 的模型「没有回复，直接显示已完成」（2026-10-20 —— **根因见 #0o**）
-
-> ⚠️ **本节的现象描述仍然有效，但「上游侧遗留」那个结论已被 #0o 推翻。**
-> 真正的原因是**请求体缺 `business`**，不是上游模型坏了。修在 #0o。
-
-> 用户原话：「此对话选择 Qoder CN 的模型，发送消息后，没有显示收到回复，
-> 直接显示了已完成。Qoder 平台下的模型就没问题」
-
-### 现象与定位
-
-- `qoder-cn` + `qfmodel` / `dfmodel` 发消息 → **界面显示「已完成」但一个字都没有**；
-  同一账号的 `qoder`（国际版）正常，`qoder-cn` 的 `auto` 也正常。
-  `requests.jsonl` 里那几行是 `ok:true` **且没有 `ttftMs` / token** ——
-  「成功但零正文」的指纹。
-- 抓原始帧（`.scratch/probe-raw-frames.mjs`，包一层 `ctx.fetch`）看到上游在
-  **HTTP 200** 的流里回业务错误：
-  ```
-  {"code":"400","message":"[FAIL]node:oa_qwen-plus-main msg:Execution failed: null",
-   "statusCodeValue":400,"statusCode":"BAD_REQUEST"}
-  ```
-  也就是说 **`qfmodel` / `dfmodel` 这两个模型在上游侧本身就是坏的**。
-
-### 根因（我们的缺陷：把错误静默丢掉了）
-
-`unwrapQoderEnvelopeStream` 把这帧**保真**转成
-`{code, message, type:'model_error'}`（这一步是对的），
-但 `src/core/sse.ts` 的 `translateChunk` **只认 `parsed.error`**：
-
-- 没有 `error` 字段 → 不命中；
-- 没有 `choices` → 也不命中；
-- 于是整帧被当成「**合法但空的 chunk**」丢掉，流随后照常 `finish(stop)`。
-
-DSH 收到「成功 + 零正文」⇒ 界面上就是「已完成，没有回复」。
-
-**这比直接报错危害大得多**：报错用户至少知道要重试，
-**静默成功会被当成模型真没话说**。
-
-### 为什么移植时会漏
-
-参考实现（`.scratch/dsh-our-free-model/.../openai-compat.ts`）对同一形态**有显式分支**，
-注释里写着：
-
-> 若只判 `statusCodeValue >= 400`，**整帧会被静默丢弃**
->（真实缺陷：网关形态的排队错误因此既不被识别、连报错都没有）
-
-即参考实现早就踩过这个坑并修好了，我们移植 `translateChunk` 时**漏了那条判据**。
-
-### 已改
-
-`translateChunk` 增加「网关形态 / 信封剥离后」的错误分支，判据覆盖两种来源：
-- `type === 'model_error'`（**信封剥离后 `statusCodeValue` 已被吃掉**，只判状态码会漏）；
-- `statusCodeValue >= 400` 或带 `stackTrace`（直连网关时的形态）。
-
-同时把 `message` / `statusCodeValue` / `stackTrace` / `type` 加进 `OpenAiChunk`
-（它们不在 OpenAI 协议里，是这条链路自己的形状，声明出来免得到处 `as` 强转）。
-
-### 顺带修掉一个既有的会崩的边界
-
-`translateChunk('null')` 原先**直接抛**
-`Cannot read properties of null (reading 'error')` —— `JSON.parse('null')` 得到 `null`，
-而后面每处都读 `parsed.xxx`。
-
-这条路径**真的会走到**：Qoder 信封里 `body: null` 的心跳帧经 `JSON.stringify` 就是
-字符串 `'null'`。目前没炸只是因为 `classifyInner` 在**上游**把心跳提前丢了 ——
-但 `translateChunk` 是导出给所有适配器用的通用函数，
-任何人直接喂它一帧 `null` 就会抛，而异常会一路冒到流消费处，
-把「跳过一帧」升级成「整轮对话失败」。
-**通用解析器不该依赖调用方替它挡住非对象 JSON**。已加一道非对象短路。
-
-### ⚠️ 防过度修正
-
-新分支必须**只**认真正的错误帧，否则正常对话会被中断。已钉住边界：
-- 正常 `choices` 帧 → 照常出正文；
-- 只有 `message`、既无状态码也无 `type`/`stackTrace` 的帧 → **不算错误**（返回空数组）；
-- 心跳帧（`null` / `{}`）→ 仍返回空数组（**issue IKJOZ8 不能回归**）。
-
-### 验证
-
-| 项 | 结果 |
-|---|---|
-| 端到端（真实信封字节 → `unwrapQoderEnvelopeStream` → `iterateSse`） | ✅ `.scratch/verify-envelope-error.mjs` 7/7 |
-| `qoder-cn/qfmodel` 真机复打 | ✅ 现在**报出上游原文**而不是静默成功 |
-| `qoder-cn/auto` 真机复打 | ✅ 正常出正文（没被误判成错误） |
-| 全量回归 | ✅ **383 宿主 + 62 客户端 + 冒烟** |
-| 真机界面 | ⏳ 待重启 DSH 后确认「报错文案真的显示出来了」 |
-
-### ~~遗留（上游侧，不是我们的 bug）~~ —— **此结论已作废，见 #0o**
-
-> ⚠️ 我原先在这里写「`qfmodel` / `dfmodel` 在上游本身就是坏的」，
-> **这是错的**。用户用官方客户端实测这两个模型完全正常。
-> 真因是**我们的请求体缺 `business` 字段**，导致请求被路由到故障节点。
-> **一行修复即可，不需要等上游。** 保留这段是为了记住这个误判。
-
-~~`qfmodel` / `dfmodel` 在上游**本身就是坏的**（`Execution failed: null`）。
-我们现在的正确行为是**把上游原文如实报出来**。用户若想用这两个模型，
-得等上游修；换 `auto` / `qmodel_38max` / `cmodel` 是好的。~~
-
-本节的另一部分（**错误帧不能被静默丢掉**）**仍然有效且已修** ——
-它保证的是「以后任何上游错误都会如实报出来」，与根因是什么无关。
-
----
-
 ## 🟡 #0m 第四轮真机反馈：提示不消失 / 任务流水 NaN / 日志三列空 / 侧栏入口（2026-10-20，代码全改完待真机）
 
 > 用户原话（重启 DSH 后实测，三条已修的先确认有效：开关画对了、额度 900 积分、
@@ -1963,11 +1307,8 @@ DSH 收到「成功 + 零正文」⇒ 界面上就是「已完成，没有回复
      `… #16 text → #17 finish(stop) → #18 usage{input:15, output:54}`，
      usage 比 finish **晚 17ms**；而 `case 'finish'` 里 `settle()` 后直接 `return`，
      那一帧**永远读不到** ⇒ `inputTokens` / `outputTokens` / `tps` 恒缺。
-- ⚠️ **我最初的判断是错的，记在这里免得后人重走**：我以为是「Qoder 没请求
   `stream_options.include_usage`」。**真打上游 5 个模型对照后否掉了**——
-  Qoder **本就会**下发 usage 末帧，带不带这个字段都一样（带上一律 200、
   没有一次 400，但**完全是多余的**）。所以**故意没加**它，理由与实测表写在
-  `src/adapters/qoder.ts` 的注释里。**别再回头加这个字段。**
 - **已改**：`settle()` 补倍率（三态：有倍率 → 两键都写；没倍率但上游标免费 →
   只写 `free:true`；**都没有 → 两键都不写**，绝不拿 0 冒充未知）；
   `startedAt` 前移到 `router.execute` 之前；`finish` 改成「**收尾但不结束**」
@@ -1978,7 +1319,6 @@ DSH 收到「成功 + 零正文」⇒ 界面上就是「已完成，没有回复
 - **顺带修**：「上游断流没给 finish」原先**块根本不关**（正文丢一截）。
 - **真实落盘对照**（字段数 7 → 14）：
   ```json
-  {"agentId":"qoder-cn","model":"auto","ok":true,"durationMs":2431,"ttftMs":2030,
    "inputTokens":15,"outputTokens":37,"reasoningTokens":34,"multiplier":0.5,
    "free":false,"tps":92.3}
   ```
@@ -2098,10 +1438,7 @@ DSH 收到「成功 + 零正文」⇒ 界面上就是「已完成，没有回复
      语气、`quota.error` 塞进大多数调用点根本不渲染的 `hint` 里、
      上游真的会下发的 `extra.isQuotaExceeded` 从没露过面。于是「没拉到」
      「拉到了真的是 0」「已用尽」在界面上分不开。
-- **实测依据**（2026-10-20，本机真实 qoder 账号，探针 `.scratch/probe-quota-shape.mjs`）：
-  `GET https://openapi.qoder.sh/sash/api/v2/me/usage` → 200，
   `userQuota = {total:0, used:0, remaining:0}`、**`addOnQuota` 字段不存在**、
-  `isQuotaExceeded: true`、`displayMode: "qoder"`。
   也就是说这个账号回的就是 **0**，我们**没有读错层** ——
   但 `isQuotaExceeded: true` 这条上游判定以前完全没显示出来。
   （CN 账号的余额在 `addOnQuota`，见 #0k；两个产品的响应形状不同，别互相套用。）
@@ -2132,7 +1469,6 @@ DSH 收到「成功 + 零正文」⇒ 界面上就是「已完成，没有回复
 | 客户端渲染 | 独立探针 `.scratch/verify-tasks-switch.mjs` | ✅ 全过 |
 | 客户端修复 | 8 组变异测试（每处单独改回坏的样子） | ✅ 8/8 被抓 |
 | 全量回归 | `npm test` | ✅ 368 宿主 + 49 客户端 + 冒烟 |
-| 真上游额度 | `multiagent_quota refresh=true`（本机 qoder 账号） | ✅ 形状与冻结契约一致 |
 | 真机界面 | **未做** —— 需要重启 DSH 后人工点一次 | ⏳ |
 
 ### 一条方法上的教训（值得留着）
@@ -2166,7 +1502,6 @@ DSH 收到「成功 + 零正文」⇒ 界面上就是「已完成，没有回复
 ## 🟡 #4 外链登录的自动轮询没有真机验证
 
 `startLogin` 现在对**设备码**和**外链**两种形态都排每 3～5 秒一次的轮询（原型要求）。
-代价是 WorkBuddy / Qoder 的 `/auth/token?state=` 会被一直问到过期。需要一次真人登录确认：
 
 1. 授权完成后 3～5 秒内界面自己变绿（不用点「手动刷新」）；
 2. 过期后停在 `expired`（灰），**不会**再变绿 —— 早期这里掉进 `else` 分支，

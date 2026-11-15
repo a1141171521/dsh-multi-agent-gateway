@@ -24,14 +24,14 @@ for (const provider of providers) {
 
 | 我们控制的 | 落到哪 |
 |---|---|
-| `providerInfo(provider).name` | **分组标题**（`OpenCode` / `Qoder` / …） |
+| `providerInfo(provider).name` | **分组标题**（`OpenCode` / `WorkBuddy` / …） |
 | `listModels()` 返回的 `model.name` | **每一行的字**（倍率标签就在这里） |
 | `listModels()` 返回的 `model.id` | 传给 `stream()` 的 model 参数 |
 
 **没有任何「分组」字段可以填。** DSH 原生选择器的分组就是 provider 路由。
 所以本插件的做法是唯一可行的做法：
 
-> **一个 Agent 注册一个 provider 路由**（`multiagent-opencode`、`multiagent-qoder`…），
+> **一个 Agent 注册一个 provider 路由**（`multiagent-opencode`、`multiagent-workbuddy`…），
 > 它的 `name` 就是分组标题；模型名里带倍率标签。
 
 ---
@@ -127,7 +127,7 @@ OpenCode 官方**不给「积分倍率」**，给的是**每百万 token 的美�
 | Claude Opus 5 | 5.00 / 25.00 | ×20.83 |
 | DeepSeek V4.1 Flash Free | 0 / 0 | 免费 |
 
-> 对**真有积分倍率**的 Agent（Qoder 那类），适配器直接返回上游给的倍率数字即可，
+> 对**真有积分倍率**的 Agent（WorkBuddy 那类），适配器直接返回上游给的倍率数字即可，
 > 不需要这套换算 —— 倍率只是 `ModelMeta.multiplier` 这一个字段，
 > **怎么得到它由适配器自己决定**（`multiplierSource` 里写清来源）。
 
@@ -163,11 +163,10 @@ OpenCode 官方**不给「积分倍率」**，给的是**每百万 token 的美�
 
 ## 5.5 需要账号的平台：登录前**不列**模型
 
-OpenCode 之外的平台（Qoder / Qoder CN / WorkBuddy / 国际版）走的是另一条路：
+OpenCode 之外的平台（WorkBuddy / 国际版）走的是另一条路：
 
 | 平台 | 模型目录从哪来 | 没登录时 |
 |---|---|---|
-| Qoder / Qoder CN | 插件内置的产品目录（`vendor/qoder` 的兜底表，含 `price_factor` 倍率） | 返回**空列表** |
 | WorkBuddy / 国际版 | 上游 `GET /v3/config`，失败回退内置表 | 返回**空列表** |
 
 没登录时返回空，不是「拉不到」，而是**故意不列**：目录是产品级的、登录前就存在，
@@ -181,46 +180,6 @@ OpenCode 之外的平台（Qoder / Qoder CN / WorkBuddy / 国际版）走的是�
   不出现表格、不出现「拉取模型」、也不出现「测一次」。账号一加进来，
   客户端会自动重拉（`loadModelsIfNeeded` 的 key 里带账号数）。
 
-## 5.6 Qoder 的倍率：随错峰窗口变化，**不能直接用 `price_factor`**
-
-Qoder 目录里的 `price_factor` 是**采集那一刻的生效价**，会随错峰窗口变化。
-`Qwen3.8-Max` 的 `promotion` 是「22:00–08:00、4 折、原价 0.5」，
-目录里存的 `0.2` 是**窗口内的折后价** —— 白天直接显示 ×0.2 就错了。
-
-算法（逐字对齐参考实现 `dsh-our-free-model` 的 `qoderDisplayName` / `promotionActiveNow`）：
-
-| 情况 | 倍率 |
-|---|---|
-| 窗口内 | `beforePromotionPriceFactor × discountFactor`（折后价） |
-| 窗口外 | `beforePromotionPriceFactor`（**原价**） |
-| 无 promotion | 目录的 `priceFactor` |
-
-两条硬规矩：
-
-1. **不采信目录的 `promotion.active`** —— 那是下发时刻的快照，客户端不重启就会过期。
-   按 `windowStart`/`windowEnd` **本地推算**（UTC+8，支持跨零点）。
-2. **「免费」只认倍率 0**，不用 `is_free`。`is_free` 是「免费额度模型」，
-   照样扣积分；真正零成本的只有 `qfmodel`（`price_factor: 0`）。
-
-`is_free` 但倍率非 0 的模型会在 `description` 里注明「免费额度模型（仍按倍率扣积分）」；
-折扣生效中会写「原价 ×0.5 → 现价 ×0.2」。
-
-### Qoder 的 uid：不在 token 里，必须单独存
-
-加密推理要用 `uid` 派生 `encrypt_user_info`，而**设备码登录给的是 `dt-...`
-不透明令牌，不是 JWT** —— 从 token 里解 uid 永远失败。
-
-| 来源 | 说明 |
-|---|---|
-| 登录响应的 `user_id` | 首选；`pollLogin()` 存成 `credentials.uid` |
-| 凭证里已有的 `uid` | 老账号走这条 |
-| `/sash/api/v2/me/usage` → `.qoderUsage.userId` | **兜底**：早期版本漏存 uid 的账号靠它补，不需要重新登录 |
-| `/sash/api/v1/me/campaigns` → `.uid` | 同上，第二个兜底端点 |
-| JWT 解析 | 最后尝试（手工粘贴 JWT 的老路径） |
-
-两个兜底端点**只认 `Bearer <device token>`，不需要 WASM 签名**（实测 2026-10-19）。
-补到之后通过 `ctx.onCredentialsRefreshed` 回写，下次直接命中。
-
 ## 6. 排序
 
 `getModelMetaList()` 返回的顺序 = 选择器里的顺序：
@@ -230,7 +189,7 @@ Qoder 目录里的 `price_factor` 是**采集那一刻的生效价**，会随错
 3. 倍率都是未知时按模型 id 字典序。
 
 分组顺序 = `llm.registerAdapter()` 的注册顺序 = `adapters/index.ts` 里的数组顺序
-（OpenCode → Qoder → Qoder CN → Trae → WorkBuddy → WorkBuddy International → 商汤小浣熊）。
+（OpenCode → WorkBuddy → WorkBuddy International → 商汤小浣熊）。
 DSH 自己会把 `deepseek-account` / `deepseek-official` 排到最前面，其余保持注册顺序。
 
 ## 6.5 只上报我勾选的模型（默认一个都不报）

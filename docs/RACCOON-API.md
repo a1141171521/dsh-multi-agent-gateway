@@ -268,7 +268,7 @@ tool_calls: [{"index":0,"id":"call_00_...","function":{"name":"get_weather","arg
 
 （\* `raccoon-8c4485` 那次）最小 472ms，最大 3744ms，**均值 ≈ 2.4s**。
 
-对比 Qoder 只晚 **17ms**。原来的 `USAGE_DRAIN_MS = 250` 是给 Qoder 那类平台调的，
+对比 WorkBuddy 只晚 **17ms**。原来的 `USAGE_DRAIN_MS = 250` 是给 WorkBuddy 那类平台调的，
 用来等小浣熊等于**永远等不到** —— 症状就是日志里「输入 / 输出 / 速度」三列恒为 `—`
 （这个缺陷用户报过一次）。
 

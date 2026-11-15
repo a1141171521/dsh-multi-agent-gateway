@@ -37,7 +37,7 @@ function jsonText(value: unknown): string {
 const AGENT_PARAM: JsonSchemaNode = {
   type: 'string',
   description:
-    'Agent id：opencode / qoder / qoder-cn / trae / workbuddy / workbuddy-intl。省略 = 全部已启用的 Agent。',
+    'Agent id：opencode / workbuddy / workbuddy-intl / raccoon。省略 = 全部已启用的 Agent。',
 }
 
 /** 注册全部工具。 */

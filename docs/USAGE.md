@@ -235,8 +235,8 @@ OpenCode          ← 分组标题（= Agent 名）
   OpenCode · DeepSeek V4.1 Flash Free (免费)
   OpenCode · MiniMax M3 (×1)
   ...
-Qoder
-  （待实现）
+WorkBuddy
+  WorkBuddy · ...
 ```
 
 选一个就能聊。思维链（`reasoning_content`）会原样透传到 DSH 的「思考过程」里。

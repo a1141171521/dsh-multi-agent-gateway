@@ -21,6 +21,7 @@ import { SseDecoder, translateChunk, normalizeUsage, isParseableJson, iterateSse
 import {
   parseQueueError,
   isBillingErrorBody,
+  isRiskControlQueue,
   queueDelayMs,
   QUEUE_MAX_DELAY_MS,
   QUEUE_BUSINESS_CODE,
@@ -80,11 +81,12 @@ import {
   decodeModelId,
   toOpenAiMessages,
   createLlmAdapter,
+  hostFailureCode,
 } from '../lib/llm/adapter.js'
 import { builtinAdapters } from '../lib/adapters/index.js'
 import { SKELETON_IDS } from '../lib/adapters/skeletons.js'
 // `resolveConfig`：验证「哪些平台默认露出」这类**默认值**（Trae 的隐藏就是靠它）。
-import { resolveConfig, RETIRED_AGENTS } from '../lib/config.js'
+import { resolveConfig, RETIRED_AGENTS, Config } from '../lib/config.js'
 
 const silent = {
   debug() {},
@@ -842,6 +844,35 @@ test('账号健康：连续失败降权，到期自动恢复', () => {
   }
 })
 
+test('账号健康：p4 风控误标的 invalid 在装载时自动恢复（真正的鉴权失效不碰）', () => {
+  const { dir, manager, cleanup } = freshAccounts()
+  try {
+    const qoder = manager.add({ agentId: 'qoder', label: 'q', credentials: { token: 'dt-x' } })
+    const auth = manager.add({ agentId: 'opencode', label: 'a', credentials: { token: 'x' } })
+    manager.markInvalid(qoder.id, {
+      kind: 'risk_control',
+      message: 'Qoder 把这个账号放进了 p4 风控慢队列（不是额度问题，也不是网络问题）。',
+      at: 0,
+    })
+    manager.markInvalid(auth.id, { kind: 'auth', message: '401 invalid credential', at: 0 })
+
+    const reloaded = new AccountManager(dir, silent, {
+      v: 1,
+      updatedAt: 0,
+      health: {
+        [qoder.id]: manager.health(qoder.id),
+        [auth.id]: manager.health(auth.id),
+      },
+      quota: {},
+    })
+    assert.equal(reloaded.load().ok, true)
+    assert.equal(reloaded.health(qoder.id).state, 'ok', 'p4 误标的 invalid 应恢复')
+    assert.equal(reloaded.health(auth.id).state, 'invalid', '真正的鉴权失效必须保留')
+  } finally {
+    cleanup()
+  }
+})
+
 // ───────────────────────── 路由 ─────────────────────────
 
 const GATEWAY = {
@@ -870,6 +901,34 @@ test('路由：401 换下一个账号，成功后返回那个账号', async () =
     assert.equal(outcome.accountId, second.id)
     assert.equal(seen.length, 2)
     assert.equal(manager.health(first.id).state, 'degraded')
+  } finally {
+    cleanup()
+  }
+})
+
+test('路由：连续 risk_control 只冷却，不把账号误标成 invalid', async () => {
+  const { manager, cleanup } = freshAccounts()
+  try {
+    const account = manager.add({ agentId: 'qoder', label: 'q', credentials: { token: 'dt-x' } })
+    const router = new AccountRouter(manager, { ...GATEWAY, degradeAfterFailures: 1 }, silent)
+    for (let i = 0; i < 6; i += 1) {
+      let calls = 0
+      const outcome = await router.execute('qoder', async () => {
+        calls += 1
+        return {
+          ok: false,
+          kind: 'risk_control',
+          message: 'Qoder 把这个账号放进了 p4 风控慢队列。',
+        }
+      })
+      assert.equal(outcome.ok, false)
+      // 一回合内只能打一次：风控后不允许再退到「降权账号」重试同一个号。
+      assert.equal(calls, 1, `第 ${i + 1} 次 execute 打了 ${calls} 次上游`)
+    }
+    // v0.3.22 的缺陷：连续风控会 markInvalid → 界面显示「凭证已失效，去重新登录」，
+    // 但 p4 是慢队列，凭证根本没坏。现在只保留 degraded + 冷却。
+    assert.equal(manager.health(account.id).state, 'degraded')
+    assert.notEqual(manager.health(account.id).state, 'invalid')
   } finally {
     cleanup()
   }
@@ -1395,14 +1454,12 @@ test('端到端：把适配器的 chunk 喂进宿主装配逻辑，流式正文�
 
 // ───────────────────────── 适配器 ─────────────────────────
 
-test('注册表：内置清单包含六个平台（Trae 已下架），且接口完整', () => {
+test('注册表：内置清单包含四个平台（Trae / Qoder 已下架），且接口完整', () => {
   const adapters = builtinAdapters()
   const registry = new AdapterRegistry()
   registry.registerAll(adapters)
   assert.deepEqual(registry.ids(), [
     'opencode',
-    'qoder',
-    'qoder-cn',
     'workbuddy',
     'workbuddy-intl',
     'raccoon',
@@ -1424,20 +1481,30 @@ test('注册表：内置清单包含六个平台（Trae 已下架），且接口
  * 所以现在改成**产品层面下架**：不在 `AGENT_ORDER`（⇒ 不注册、不进选择器、设置页不出现），
  * 并在 `RETIRED_AGENTS` 里登记（⇒ 就算有人手工把 `visible` 打开也没用）。
  * 适配器代码与其单测保留 —— 将来补上 OAuth 再解除。
+ *
+ * `qoder` / `qoder-cn` 于 2026-11-15 按产品决定**永久隐藏**，同样登记在
+ * `RETIRED_AGENTS`，且不在注册表 / 配置 schema / 客户端清单里。
  */
-test('Trae 已下架：不在注册表，RETIRED_AGENTS 登记，配置也默认不露出', () => {
+test('Trae / Qoder 已下架：不在注册表，RETIRED_AGENTS 登记，配置也默认不露出', () => {
   const ids = builtinAdapters().map((adapter) => adapter.id)
-  assert.ok(!ids.includes('trae'), 'trae 不能在注册表 —— 否则设置页会出现一个点了必然失败的入口')
-  assert.ok(RETIRED_AGENTS.includes('trae'), 'RETIRED_AGENTS 必须同步登记（两处是同一件事的两半）')
+  for (const retired of ['trae', 'qoder', 'qoder-cn']) {
+    assert.ok(!ids.includes(retired), `${retired} 不能在注册表`)
+    assert.ok(RETIRED_AGENTS.includes(retired), `RETIRED_AGENTS 必须同步登记 ${retired}`)
+  }
 
-  const resolved = resolveConfig({}, { knownAgentIds: ids, defaultDataDir: 'x' })
+  const resolved = resolveConfig(
+    { agents: { qoder: { enabled: true, visible: true }, trae: { enabled: true, visible: true } } },
+    { knownAgentIds: ids, defaultDataDir: 'x' },
+  )
   // 不在注册表 ⇒ 连配置项都不再生成（比「生成了但默认关掉」更彻底：
   // 用户连勾都勾不到，也就不会再点到一个必然失败的登录按钮）。
-  assert.equal(resolved.agents.trae, undefined, 'trae 不该再生成配置项')
+  for (const retired of ['trae', 'qoder', 'qoder-cn']) {
+    assert.equal(resolved.agents[retired], undefined, `${retired} 不该再生成配置项`)
+  }
 
   // 其余平台不受影响（商汤小浣熊 2026-10-27 加入，默认可见）
   const active = (config, id) => config.agents[id].enabled === true && config.agents[id].visible === true
-  for (const id of ['opencode', 'qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
+  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
     assert.equal(active(resolved, id), true, `${id} 不该被连累`)
   }
 })
@@ -2687,21 +2754,21 @@ test('buddyHeaders：五个身份头 + Bearer 一个都不能少', () => {
   assert.equal(cn['x-product'], 'CodeBuddy')
 })
 
-test('内置适配器：六个平台全部已真实现（Trae 已下架，不再有骨架）', async () => {
+test('内置适配器：四个平台全部已真实现（Trae / Qoder 已下架，不再有骨架）', async () => {
   const { builtinAdapters } = await import('../lib/adapters/index.js')
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
-  // 2026-11-02 Trae 下架（issue #9：没有登录能力）后，注册表里是六个平台。
-  for (const id of ['opencode', 'qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
+  // 2026-11-02 Trae 下架、2026-11-15 Qoder / Qoder CN 永久隐藏后，注册表里是四个平台。
+  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
     assert.equal(byId.get(id)?.implemented, true, `${id} 应当已实现`)
     assert.equal(byId.get(id)?.capabilities.chat, true, `${id} 应当声明支持对话`)
   }
   assert.deepEqual(
     adapters.map((item) => item.id),
-    ['opencode', 'qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl', 'raccoon'],
+    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon'],
   )
   // 骨架工厂仍然存在（新增平台时的起点），只是当前没有平台停在骨架状态。
-  assert.deepEqual([...SKELETON_IDS], ['qoder', 'qoder-cn', 'workbuddy', 'workbuddy-intl'])
+  assert.deepEqual([...SKELETON_IDS], ['workbuddy', 'workbuddy-intl'])
 })
 
 // ─────────────────────────── 版本更新（真实 git 仓库） ───────────────────────────
@@ -4014,6 +4081,62 @@ test('排队端到端：iterateSse 从真实 SSE 流里产出 rate_limit + 延�
   assert.match(f?.message ?? '', /排队/)
 })
 
+// ─────────────────────────────────────────────────────────────────────────────
+// p4：Qoder 的风控慢队列（不是容量队列）
+//
+// 官方论坛（2026-11-09 / 11-11）对「国际版免费账号一直排队、换哪个模型都一样」的
+// 答复原文：免费账号因访问行为触发平台安全风控，表现为排队等待、响应较慢。
+// 本机 2026-11-15 实测：6 个模型 / 2 个 host / 3 种客户端身份，间隔 65 秒再打，
+// 全部是 `10605 / queueType=p4 / retryAfterSeconds=60`。
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('p4 队列：判成 risk_control（不是可重试的 rate_limit）', async () => {
+  const inner = JSON.stringify({
+    isQueued: true,
+    queueType: 'p4',
+    retryAfterSeconds: 60,
+    serviceAvailable: true,
+    queueCount: 1,
+  })
+  const f = await firstSseError(
+    sseResponseOf([{ code: '10605', message: inner, type: 'model_error' }]),
+  )
+  assert.equal(f?.kind, 'risk_control')
+  assert.equal(f?.retryAfterMs, undefined, 'p4 不能给 retryAfterMs，否则 router 只冷却 60 秒')
+  assert.match(f?.message ?? '', /p4/)
+  assert.match(f?.message ?? '', /风控/)
+  assert.match(f?.message ?? '', /换一个账号/)
+})
+
+test('p4 队列：动作是换号 + 不重试同一个号', () => {
+  assert.equal(shouldSwitchAccount('risk_control'), true)
+  assert.equal(isRetryable('risk_control'), false)
+})
+
+test('p4 队列：DSH 失败码映射成它认识的 RATE_LIMIT（否则正文被吞）', () => {
+  // 真机 2026-11-15：传 RISK_CONTROL，DSH Go 只画「本轮出错了」，完整中文说明一个字不显示。
+  // RATE_LIMIT 是移动端 UI 会渲染 message 的码；配合 30 分钟 providerRetryAfterMs
+  // 让宿主放弃自动重试（> maxDelayMs 30s）。
+  assert.equal(hostFailureCode('risk_control'), 'RATE_LIMIT')
+  assert.equal(hostFailureCode('rate_limit'), 'RATE_LIMIT')
+  assert.equal(hostFailureCode('quota'), 'QUOTA')
+})
+
+test('p4 队列：HTTP 4xx 分支也用同一判据（QoderAdapter.detectError）', () => {
+  const adapter = new QoderAdapter(QODER_CN)
+  const inner = JSON.stringify({ isQueued: true, queueType: 'p4', retryAfterSeconds: 60 })
+  const body = JSON.stringify({ code: '10605', message: inner })
+  assert.equal(adapter.detectError(403, body, new Headers()), 'risk_control')
+  const p3 = JSON.stringify({ code: '10605', message: JSON.stringify({ isQueued: true, queueType: 'p3' }) })
+  assert.equal(adapter.detectError(403, p3, new Headers()), 'rate_limit')
+})
+
+test('p4 队列：大小写与空白不敏感，p40 不能误判', () => {
+  const info = parseQueueError(JSON.stringify({ isQueued: true, queueType: ' P4 ' }))
+  assert.equal(isRiskControlQueue(info), true)
+  assert.equal(isRiskControlQueue({ queueType: 'p40' }), false)
+})
+
 test('排队端到端：跨 chunk 切分的一帧也能识别（SSE 缓冲回归）', async () => {
   // 一个 SSE 事件被 TCP 切成两段是常态，切成两段后仍必须识别出排队。
   const inner = JSON.stringify({ isQueued: true, retryAfterSeconds: 30 })
@@ -4340,4 +4463,54 @@ test('取消：execute 立刻返回 aborted，不发起任何尝试', async () =
   } finally {
     cleanup()
   }
+})
+// ─────────────────── DSH Go：Config schema 兼容性 ───────────────────
+
+/**
+ * DSH Go 的 plugin-config bridge 会遍历 `Config.toJSON()` 的引用图：
+ * 只认 object / dict / array / string / number / boolean / const / union /
+ * intersect / transform；裸 `any` 只有 secret 字段才放行，否则整份 Config
+ * 判成 `unsupported-schema`，手机上设置页只显示「暂不支持在这里设置」。
+ *
+ * 真机报障（2026-11-15）：`extraAgents: Schema.dict(Schema.any())` 命中了这条，
+ * 所以这里把 DSH Go 的检查逻辑原样复刻成回归用例 —— 以后谁往 schema 里加裸 any，
+ * 这个测试会精确报出路径。
+ */
+test('★ Config schema 不含 DSH Go 不支持的裸 any（否则手机设置页显示「暂不支持在这里设置」）', () => {
+  const graph = Config.toJSON()
+  const types = new Set(['object', 'dict', 'array', 'string', 'number', 'boolean', 'const', 'union', 'intersect', 'transform'])
+  const badKeys = new Set(['__proto__', 'prototype', 'constructor', '__jsExpr'])
+  const bad = []
+  const visiting = new Set()
+  const visited = new Set()
+  const check = (id, secret, path) => {
+    const node = graph.refs[id]
+    if (node === undefined) {
+      bad.push(`${path}: 缺少节点 ${id}`)
+      return
+    }
+    const hidden = secret || node.meta?.role === 'secret'
+    const key = `${id}:${hidden}`
+    if (visiting.has(id)) return
+    if (visited.has(key)) return
+    if (!types.has(node.type) && !(node.type === 'any' && hidden)) bad.push(`${path}: type=${node.type}`)
+    visiting.add(id)
+    for (const k of Object.keys(node.dict ?? {})) if (badKeys.has(k)) bad.push(`${path}.${k}: 非法键`)
+    for (const [k, child] of Object.entries(node.dict ?? {})) check(child, hidden, `${path}.${k}`)
+    for (const child of node.list ?? []) check(child, hidden, `${path}[]`)
+    if (node.inner !== undefined) check(node.inner, hidden, `${path}[inner]`)
+    visiting.delete(id)
+    visited.add(key)
+  }
+  check(graph.uid, false, '(root)')
+  assert.deepEqual(bad, [], `DSH Go 会拒绝这些 schema 节点：\n${bad.join('\n')}`)
+})
+
+test('★ 移除 schema 的 extraAgents 后，YAML 里的 extraAgents 仍能透传到运行时', () => {
+  // schemastery 对 object 的未知键原样保留；extraAgents 只能通过 cordis.patch.yml 写，
+  // 不写进 schema 只是让 DSH Go 的设置表单可渲染，不影响运行期读取。
+  const parsed = Config({ extraAgents: { thirdparty: { enabled: false, upstream: { apiBaseUrl: 'https://x' } } } })
+  assert.deepEqual(parsed.extraAgents, {
+    thirdparty: { enabled: false, upstream: { apiBaseUrl: 'https://x' } },
+  })
 })

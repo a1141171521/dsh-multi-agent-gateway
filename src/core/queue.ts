@@ -204,6 +204,34 @@ export function parseQueueError(body: unknown): QueueInfo | undefined {
 }
 
 /**
+ * `p4` 队列是不是 Qoder 的**风控慢车道**。
+ *
+ * ## 为什么必须与普通容量排队分开
+ *
+ * Qoder 的 `10605` 排队体里有 `queueType`。`p1`–`p3` 是不同优先级的**容量队列**
+ * （等一会儿/换模型可能就过），而 `p4` 是**账号级风控**的慢车道：
+ *
+ * - 2026-11-09 / 11-11 Qoder 官方论坛对「国际版免费账号一直排队、换哪个模型都一样」
+ *   的答复原文：
+ *   > 经核实，您的免费账号因访问行为触发了平台的安全风控机制，目前处于限制使用状态
+ *   > （表现为使用时排队等待、响应较慢），相关限制措施正按平台规则正常执行。
+ *   （<https://forum.qoder.com/t/13804>、<https://forum.qoder.com/t/13844>）
+ * - 本机实测（2026-11-15，国际版 Free 账号，800 add-on credits、`isQuotaExceeded:false`）：
+ *   `auto` / `qmodel_38max` / `cmodel` / `qmodel_latest` / `dfmodel` / `qfmodel`
+ *   六个模型、`api2` / `api3` 两个 host、CLI/App 三种客户端身份，间隔 65 秒再打，
+ *   全部返回同一形态：`10605 / queueType=p4 / retryAfterSeconds=60`。
+ *
+ * ⇒ 这不是模型容量、不是额度、更不是网络；**同一个账号继续重试不会通过**，
+ * 只会让「异常访问」的风控印象更深。正确处置是换账号 + 让这个号静默一段时间。
+ *
+ * ⚠️ 只认 `p4`。`p3` 在参考实现与我们的单测里都是普通容量排队，
+ * 把它也判成风控会让好账号被无谓锁 30 分钟。
+ */
+export function isRiskControlQueue(info: QueueInfo | undefined): boolean {
+  return info?.queueType?.trim().toLowerCase() === 'p4'
+}
+
+/**
  * 一条错误体是否命中**额度当天耗尽**。
  *
  * 判据 = 业务码 `110` **或** 明确的额度文案（见 {@link looksLikeBillingError}）。
@@ -282,4 +310,24 @@ export function describeQueueError(info: QueueInfo, delayMs: number | undefined)
   // 去查了一次额度，别让他再查第二次。
   parts.push('这是容量排队，不是你的额度用尽')
   return `${parts.join('，')}。`
+}
+
+/**
+ * `p4` 风控队列的展示文案（**不要复用 {@link describeQueueError}**）。
+ *
+ * `describeQueueError` 会说「容量排队，不是你的额度用尽」—— 对 p4 是**反向误导**：
+ * 用户会以为再等等就好，于是一直重试同一个号。p4 的正确动作是「换号 + 静默」，
+ * 必须把 Qoder 官方对风控的说明原样给到用户。
+ *
+ * @param info - {@link parseQueueError} 的结果（`queueType` 应为 `p4`）。
+ */
+export function describeRiskControlQueue(info: QueueInfo): string {
+  const tier = info.queueType ?? 'p4'
+  return (
+    `Qoder 把这个账号放进了 ${tier} 风控慢队列（不是额度问题，也不是网络问题）。` +
+    '同一个账号继续重试不会通过，只会加深风控印象；路由器会换用其它账号，这个号会冷却一段时间。\n\n' +
+    'Qoder 官方对这类现象的原话：免费账号因访问行为触发平台安全风控后，' +
+    '「表现为使用时排队等待、响应较慢」，限制按平台规则执行。\n\n' +
+    '如果这是你唯一的 Qoder 账号：请换一个账号，或在 Qoder 论坛发帖申请复核。'
+  )
 }

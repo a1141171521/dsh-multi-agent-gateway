@@ -1,5 +1,5 @@
 /**
- * 四个待实现 Agent 的骨架声明。
+ * 待实现 Agent 的骨架声明。
  *
  * 每个条目都是**一个 Object 字面量**：加一个新 Agent 只在这里加一项，
  * 再去 `adapters/index.ts` 的数组里带上它 —— 核心调度代码零改动。
@@ -7,6 +7,7 @@
  * ⚠️ **Trae 已从本表移除**（2026-10-19）：它升级成了真实现，见 `adapters/trae.ts`。
  * 留着会和真实现重复注册，而重复注册的症状是「同一个 agentId 在注册表里被覆盖」——
  * 哪个赢取决于顺序，极难排查。
+ * `qoder` / `qoder-cn` 于 2026-11-15 按产品决定永久隐藏，连骨架也不再保留。
  *
  * 下方注释里的上游形态是公开可查的常识性描述（留作实现时的起点），
  * **没有**写任何私有/逆向得到的东西；真正实现时应当以官方文档为准。
@@ -14,26 +15,6 @@
 
 import { createSkeleton, type SkeletonSpec } from './skeleton.js'
 import type { BaseAdapter } from './base.js'
-
-/** Qoder（阿里云旗下的 AI 编程工具）。 */
-const QODER: SkeletonSpec = {
-  id: 'qoder',
-  name: 'Qoder',
-  doc: 'https://qoder.com/',
-  upstream: 'Qoder 桌面/网页端，接口为自有 REST + SSE，鉴权通常是登录后的 bearer 或 cookie；有每日签到与积分（Credits）体系。',
-  credentialHint: '登录 Qoder 后从浏览器/客户端的请求头里取 authorization 或 cookie，粘贴到本插件的账号里。',
-  known: { checkIn: true, quota: true, models: true, chat: true, reasoning: true },
-}
-
-/** Qoder 国内版（与 Qoder 国际版是两套独立域名与账号体系）。 */
-const QODER_CN: SkeletonSpec = {
-  id: 'qoder-cn',
-  name: 'Qoder CN',
-  doc: 'https://qoder.com/',
-  upstream: 'Qoder 国内站，独立域名与账号体系，接口形状与 Qoder 相近但路径/字段不同；有签到与积分倍率概念。',
-  credentialHint: '国内站登录后的凭证（bearer / cookie）。与 Qoder 国际版的账号不通用。',
-  known: { checkIn: true, quota: true, models: true, chat: true, reasoning: true },
-}
 
 /** WorkBuddy（国内版）。 */
 const WORKBUDDY: SkeletonSpec = {
@@ -57,8 +38,8 @@ const WORKBUDDY_INTL: SkeletonSpec = {
 
 /** 全部骨架。 */
 export function builtinSkeletons(): BaseAdapter[] {
-  return [QODER, QODER_CN, WORKBUDDY, WORKBUDDY_INTL].map((spec) => createSkeleton(spec))
+  return [WORKBUDDY, WORKBUDDY_INTL].map((spec) => createSkeleton(spec))
 }
 
-/** 供测试断言「四个骨架都在」（Trae 已升级为真实现，不在此列）。 */
-export const SKELETON_IDS = [QODER.id, QODER_CN.id, WORKBUDDY.id, WORKBUDDY_INTL.id] as const
+/** 供测试断言「两个骨架都在」。 */
+export const SKELETON_IDS = [WORKBUDDY.id, WORKBUDDY_INTL.id] as const

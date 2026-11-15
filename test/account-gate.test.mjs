@@ -385,27 +385,27 @@ function fakeHostContext() {
 test('★ 账号变更触发路由重注册 + 通知 DSH 重读目录（根因 B）', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mag-gate-notify-'))
   const { ctx, seen } = fakeHostContext()
-  // 用真适配器，但把平台收窄到 opencode（免账号）+ qoder（需账号）。
+  // 用真适配器，但把平台收窄到 opencode（免账号）+ workbuddy（需账号）。
   const handle = apply(ctx, { dataDir: dir })
   try {
-    // 启动时：opencode 免账号 → 注册；qoder 零账号 → 不注册。
+    // 启动时：opencode 免账号 → 注册；workbuddy 零账号 → 不注册。
     assert.ok(seen.registered.includes('multiagent-opencode'), '免账号平台启动时就该注册')
-    assert.ok(!seen.registered.includes('multiagent-qoder'), '零账号的 qoder 启动时不该注册')
+    assert.ok(!seen.registered.includes('multiagent-workbuddy'), '零账号的 workbuddy 启动时不该注册')
 
     const before = seen.replaced.length
 
-    // ① 加一个 qoder 账号 → 该平台要注册上，并通知 DSH 重读。
+    // ① 加一个 workbuddy 账号 → 该平台要注册上，并通知 DSH 重读。
     //    走 `runtime.addAccount()`（公开入口）—— 界面点「添加账号」走的就是这条，
     //    它才会触发 `afterAccountsChanged()`。直接用 `accounts.add()` 是底层写操作，
     //    刻意不带善后（那正是根因 B 的成因）。
-    const created = handle.runtime.addAccount({ agentId: 'qoder', label: 'Q', credentials: { token: 't' } })
-    assert.ok(seen.registered.includes('multiagent-qoder'), '加账号后该平台必须注册上')
+    const created = handle.runtime.addAccount({ agentId: 'workbuddy', label: 'W', credentials: { token: 't' } })
+    assert.ok(seen.registered.includes('multiagent-workbuddy'), '加账号后该平台必须注册上')
     assert.ok(seen.replaced.length > before, '★ 必须通知 DSH 重读目录，否则界面不刷新')
 
-    // ② 删掉最后一个 qoder 账号 → 路由要被摘掉 + 再通知一次
+    // ② 删掉最后一个 workbuddy 账号 → 路由要被摘掉 + 再通知一次
     const beforeRemove = seen.replaced.length
     handle.runtime.removeAccount(String(created.id))
-    assert.ok(seen.disposed.includes('multiagent-qoder'), '★ 删光账号后必须主动摘掉路由')
+    assert.ok(seen.disposed.includes('multiagent-workbuddy'), '★ 删光账号后必须主动摘掉路由')
     assert.ok(seen.replaced.length > beforeRemove, '★ 摘掉之后必须再通知一次，DSH 才会重读')
   } finally {
     handle.dispose()
@@ -547,23 +547,23 @@ test('别误伤：trae 仍然因 visible:false 不在选择器里（真适配器
   }
 })
 
-test('别误伤：有账号的 Qoder 正常在（真适配器 + 内存账号）', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mag-gate-qoder-'))
+test('别误伤：有账号的 WorkBuddy 正常在（真适配器 + 内存账号）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mag-gate-workbuddy-'))
   const adapters = builtinAdapters()
   const config = resolveConfig({ dataDir: dir }, { knownAgentIds: adapters.map((a) => a.id), defaultDataDir: dir })
   const runtime = new GatewayRuntime({ config, adapters, dshLogger: silent })
   try {
-    assert.ok(!runtime.exposedAgentIds().includes('qoder'), '前提：零账号时 qoder 被门掉')
+    assert.ok(!runtime.exposedAgentIds().includes('workbuddy'), '前提：零账号时 workbuddy 被门掉')
 
-    // 内存里给 qoder 建一个账号（不碰用户真实账号文件）。
-    const account = runtime.accounts.add({ agentId: 'qoder', label: '内存账号', credentials: { token: 't' } })
+    // 内存里给 workbuddy 建一个账号（不碰用户真实账号文件）。
+    const account = runtime.accounts.add({ agentId: 'workbuddy', label: '内存账号', credentials: { token: 't' } })
     const exposed = runtime.exposedAgentIds()
-    assert.ok(exposed.includes('qoder'), '有账号后 qoder 必须回来')
+    assert.ok(exposed.includes('workbuddy'), '有账号后 workbuddy 必须回来')
     assert.ok(exposed.includes('opencode'), 'opencode 不受影响')
 
     // 删掉后又门掉，且不影响别人
     runtime.removeAccount(account.id)
-    assert.ok(!runtime.exposedAgentIds().includes('qoder'))
+    assert.ok(!runtime.exposedAgentIds().includes('workbuddy'))
     assert.ok(runtime.exposedAgentIds().includes('opencode'))
   } finally {
     runtime.dispose()
