@@ -66,6 +66,14 @@ export interface RuntimeOptions {
 const MODELS_TTL_MS = 5 * 60_000
 
 /**
+ * 探测拿到首帧后，再等多久收 usage 末帧（毫秒）。
+ *
+ * WorkBuddy 的计费回执（`usage.credit`）在流的最后，提前退出就拿不到；
+ * `max_tokens: 8` 的探测通常几十毫秒收完，1.5s 只是兜底上限。
+ */
+const PROBE_USAGE_DRAIN_MS = 1_500
+
+/**
  * 「账号门」的**纯判定** —— 这个平台现在该不该出现在 DSH 的模型选择器里。
  *
  * 用户报障：「当某个平台的账号被全部移除后，则在对话框的模型选择列表中，
@@ -288,6 +296,10 @@ export class GatewayRuntime {
       log: this.logger.child(`agent:${agentId}`),
       http: createHttp(this.logger.child(`http:${agentId}`), config.requestTimeoutMs),
       cache: new MemoryCache(),
+      facts: {
+        get: <T>(key: string) => this.accounts.fact<T>(key),
+        set: <T>(key: string, value: T) => this.accounts.setFact(key, value),
+      },
       now: () => Date.now(),
       // OAuth 登录态续期后回写账号库（加密落盘）—— 少了这一步，重启后要重新登录。
       onCredentialsRefreshed: (accountId, patch) => {
@@ -1344,6 +1356,15 @@ export class GatewayRuntime {
     const timer = setTimeout(() => controller.abort(), PROBE_DEFAULTS.timeoutMs)
     const started = Date.now()
     let ttftMs: number | undefined
+    /**
+     * 拿到首帧后，再等多久专门收 **usage 末帧**。
+     *
+     * ⚠️ 不能像以前那样「看到第一段正文就 break」：WorkBuddy 的计费回执
+     * （`usage.credit` / `original_credit`）在**流的最后一帧**，提前退出就永远
+     * 拿不到 —— 用户点「测试」后倍率仍不更新的根因就在这里。
+     * `max_tokens: 8` 的探测通常几十毫秒就收完，1.5s 只是兜底。
+     */
+    let drainUntil = 0
     const payload: ChatRequest = {
       model: modelId,
       messages: [{ role: 'user', content: 'ping' }],
@@ -1353,15 +1374,24 @@ export class GatewayRuntime {
     try {
       for await (const event of adapter.requestChatStream(payload, record, context, controller.signal) as AsyncIterable<StreamEvent>) {
         if (event.type === 'text' || event.type === 'reasoning' || event.type === 'tool_call') {
-          if (ttftMs === undefined) ttftMs = Date.now() - started
-          break
+          if (ttftMs === undefined) {
+            ttftMs = Date.now() - started
+            drainUntil = Date.now() + PROBE_USAGE_DRAIN_MS
+          }
+          continue
         }
+        if (event.type === 'usage') break
         if (event.type === 'error') {
           const failure = event.failure
           const status = typeof failure.status === 'number' ? failure.status : undefined
           return { status, text: failure.message ?? '', error: failure.message, ...(ttftMs === undefined ? {} : { ttftMs }) }
         }
-        if (event.type === 'finish') break
+        if (event.type === 'finish') {
+          // ⚠️ 不要在这里 break：usage 末帧排在 finish **之后**（见上）。
+          if (drainUntil === 0) drainUntil = Date.now() + PROBE_USAGE_DRAIN_MS
+          continue
+        }
+        if (drainUntil > 0 && Date.now() >= drainUntil) break
       }
       // 走到这里说明拿到过内容（或上游正常收尾）—— 只要没抛错就算放行
       return { status: 200, text: 'ok', ...(ttftMs === undefined ? {} : { ttftMs }) }

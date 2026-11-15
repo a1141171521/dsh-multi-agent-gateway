@@ -111,6 +111,7 @@ import type {
   ModelMeta,
   QuotaSnapshot,
   StreamEvent,
+  TokenUsage,
 } from '../core/types.js'
 
 /** 一个 Buddy 系产品的全部差异配置。 */
@@ -220,6 +221,14 @@ const BUDDY_DEPLOYMENT_TYPE = 'SaaS'
  * **不校验内容** —— 所以选最小、最中性的这句，不要夹带任何业务指令。
  */
 const BUDDY_MINIMAL_SYSTEM = 'You are a helpful assistant.'
+
+/**
+ * 「计费回执」学到的免费/付费事实保留多久。
+ *
+ * 72 小时：覆盖「今天用过、明天/后天继续用」的连续场景；每次真实请求都会刷新时间戳，
+ * 所以天天用就一直免费；停用三天后回到目录价重新判断（避免把过期活动当成永久免费）。
+ */
+const BILLING_FACT_TTL_MS = 72 * 60 * 60_000
 
 /** 国内版（copilot.tencent.com）。 */
 export const BUDDY_CN: BuddyProduct = {
@@ -790,6 +799,16 @@ export class BuddyAdapter extends BaseAdapter {
   private readonly product: BuddyProduct
   /** 上一次 `getModelMetaList()` 是不是用的内置表（见 `modelListSource()`）。 */
   private modelListFromFallback = false
+  /**
+   * 从真实计费回执学到的「该模型此刻是不是免费」。
+   *
+   * 为什么要它：`/v3/config` 的 `credits` 是**目录价**，活动/免费额度不一定体现在
+   * 里面 —— 实测 2026-11-15：`hy4free` 目录价 `x0.29`，但真打一次请求的
+   * `usage` 是 `credit: 0, original_credit: 0.01`（真的没扣积分）。只看配置就会
+   * 把「明明免费」的模型显示成付费（用户报障原文：「hy4模型明明是免费
+   * 为什么我们这里显示了倍率」）。这里用**实际扣费**给目录纠偏。
+   */
+  private readonly billingFacts = new Map<string, { free: boolean; at: number }>()
 
   constructor(product: BuddyProduct) {
     super({
@@ -888,6 +907,95 @@ export class BuddyAdapter extends BaseAdapter {
     // TTL 与模型目录缓存同量级（5 分钟）：上游改档位不是高频事件，
     // 但也不能永久缓存（新模型上线后要能自己好）。
     ctx.cache.set(this.reasoningCacheKey(), table, 5 * 60_000)
+  }
+
+  /**
+   * 记下一条计费回执。
+   *
+   * `credit` 是实际扣费、`originalCredit` 是折扣前金额：
+   *   - `credit === 0 && originalCredit > 0` → **此刻真的免费**（活动 / 免费额度）；
+   *   - `credit > 0` → 付费（哪怕配置里写着免费，也以真实扣费为准）。
+   * 两者缺一（其它上游 / 老版本 / 非计费响应）→ 不动，保持目录口径。
+   *
+   * ⚠️ 事实会写进 `ctx.facts`（落 `state.json`），所以**重启后仍然有效** ——
+   * 用户问的「明天还是免费能显示免费吗」靠的就是这一条：今天用过并实测到
+   * `credit: 0`，明天打开选择器不用先发请求也能显示免费。
+   */
+  private noteBilling(model: string, usage: TokenUsage, ctx: AdapterContext): void {
+    const credit = usage.credit
+    const original = usage.originalCredit
+    if (typeof credit !== 'number' || typeof original !== 'number') return
+    if (original <= 0) return
+    this.billingFacts.set(model, { free: credit === 0, at: ctx.now() })
+    this.persistBillingFacts(ctx)
+  }
+
+  /** `ctx.facts` 里的键（按产品隔离，两个产品的模型池不同）。 */
+  private billingKey(): string {
+    return `buddy:billing:${this.product.agentId}`
+  }
+
+  /** 把落盘的计费事实读进内存（每次使用前读一次，保证跨重启生效）。 */
+  private loadBillingFacts(ctx: AdapterContext): void {
+    const stored = ctx.facts?.get<Record<string, { free?: unknown; at?: unknown }>>(this.billingKey())
+    if (stored === undefined || typeof stored !== 'object' || stored === null) return
+    for (const [model, fact] of Object.entries(stored)) {
+      if (fact === null || typeof fact !== 'object') continue
+      if (typeof fact.free !== 'boolean' || typeof fact.at !== 'number' || !Number.isFinite(fact.at)) continue
+      const existing = this.billingFacts.get(model)
+      // 同一模型多条来源时取更新的一条（内存里可能是本次进程刚记的）。
+      if (existing === undefined || fact.at > existing.at) this.billingFacts.set(model, { free: fact.free, at: fact.at })
+    }
+  }
+
+  /** 把内存里的计费事实写回 `ctx.facts`（没有这个口子就只在进程内有效）。 */
+  private persistBillingFacts(ctx: AdapterContext): void {
+    if (ctx.facts === undefined) return
+    const now = ctx.now()
+    const fresh: Record<string, { free: boolean; at: number }> = {}
+    for (const [model, fact] of this.billingFacts) {
+      // 顺手清掉过期的：模型下线后不会永远占着 state.json。
+      if (now - fact.at > BILLING_FACT_TTL_MS) {
+        this.billingFacts.delete(model)
+        continue
+      }
+      fresh[model] = fact
+    }
+    ctx.facts.set(this.billingKey(), fresh)
+  }
+
+  /**
+   * 把学到的计费事实盖到模型目录上。
+   *
+   * ⚠️ 只覆盖价格相关字段（`multiplier` / `free` / `multiplierSource`），
+   * 名字、上下文、思考档位一律不动 —— 这是「价格纠偏」，不是「重写目录」。
+   */
+  private applyBillingFacts(list: ModelMeta[], ctx: AdapterContext): ModelMeta[] {
+    this.loadBillingFacts(ctx)
+    if (this.billingFacts.size === 0) return list
+    const now = ctx.now()
+    let pruned = false
+    const mapped = list.map((item) => {
+      const fact = this.billingFacts.get(item.id)
+      if (fact === undefined) return item
+      if (now - fact.at > BILLING_FACT_TTL_MS) {
+        this.billingFacts.delete(item.id)
+        pruned = true
+        return item
+      }
+      if (fact.free) {
+        return { ...item, multiplier: 0, free: true, multiplierSource: 'buddy:usage' }
+      }
+      // 付费事实：目录若写着免费（活动价 0），不能继续显示免费；
+      // 但真实倍率又不知道 —— 退回「未知倍率」比编一个数字诚实。
+      if (item.multiplier === 0 || item.free === true) {
+        const { multiplier: _multiplier, free: _free, ...rest } = item
+        return { ...rest, multiplierSource: 'buddy:usage' }
+      }
+      return item
+    })
+    if (pruned) this.persistBillingFacts(ctx)
+    return mapped
   }
 
   /**
@@ -1066,7 +1174,7 @@ export class BuddyAdapter extends BaseAdapter {
       })
       if (response.ok) {
         const body: unknown = await response.json()
-        parsed = parseModelsFromConfig(body)
+        parsed = this.applyBillingFacts(parseModelsFromConfig(body), ctx)
         // 顺手把「每个模型声明了什么档位」缓存起来 —— 请求侧要用它决定发不发
         // `reasoning_effort`（发模型没声明过的值会 400）。
         // 见 `effortsOf()` 的说明：拿不到缓存时**放行**而不是拦下。
@@ -1768,6 +1876,8 @@ export class BuddyAdapter extends BaseAdapter {
       },
       signal,
     )) {
+      // 计费回执是「免费/付费」最可信的证据：先记下来，下次刷新模型目录时纠偏。
+      if (event.type === 'usage') this.noteBilling(payload.model, event.usage, ctx)
       yield event
     }
     if (malformed > 0) ctx.log.warn(`本次流共跳过 ${malformed} 条无法解析的事件`)

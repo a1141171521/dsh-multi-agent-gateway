@@ -134,6 +134,120 @@ function zonedMinutes(now: Date, timeZone: unknown): number | undefined {
   }
 }
 
+/**
+ * 取指定时区「墙上日期」（年/月/日）。
+ *
+ * 与 {@link zonedMinutes} 同款理由：时区由服务端下发，不能硬编码 +8。
+ * 时区非法 / Intl 失败时返回 undefined（调用方按「不误杀」处理）。
+ */
+function zonedDate(now: Date, timeZone: unknown): { year: number; month: number; day: number } | undefined {
+  const zone = typeof timeZone === 'string' && timeZone.length > 0 ? timeZone : 'Asia/Shanghai'
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now)
+    const read = (type: string): number => Number(parts.find((part) => part.type === type)?.value)
+    const year = read('year')
+    const month = read('month')
+    const day = read('day')
+    return Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day) ? { year, month, day } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 英文月份缩写 → 月份数字（活动文案的英文形态用）。 */
+const EN_MONTHS: Readonly<Record<string, number>> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+}
+
+/**
+ * 从活动文案里取「结束日期」的月/日。
+ *
+ * 为什么需要它：上游的 `schedule.validUntil` 与**同一块活动文案**经常差一天 ——
+ * 实测（2026-11-15，WorkBuddy CN `/v3/config`）`hy4-free-trial-202611`：
+ *
+ * ```json
+ * "hover": { "textZh": "11月4日–11月15日，每日赠送免费额度，订阅用户享更高配额" },
+ * "schedule": { "validFrom": "2026-11-04T00:00:00+08:00", "validUntil": "2026-11-15T00:00:00+08:00" }
+ * ```
+ *
+ * 文案说「至 11 月 15 日」，机器字段却停在 15 日 00:00 —— 若按纯瞬时比较，
+ * 15 日白天就显示成原价。实测同一时刻真打 `hy4free` 的计费回执是
+ * `credit: 0, original_credit: 0.01`（**真的免费**），证明文案才是对的。
+ *
+ * 只认「月日」不认年份：中文文案普遍不带年份，年份由 `validUntil` 兜底。
+ */
+function promotionTextEnd(item: Record<string, unknown>): { month: number; day: number } | undefined {
+  const hover = item.hover
+  if (typeof hover !== 'object' || hover === null) return undefined
+  const record = hover as Record<string, unknown>
+  const text =
+    typeof record.textZh === 'string' && record.textZh !== ''
+      ? record.textZh
+      : typeof record.textEn === 'string' && record.textEn !== ''
+        ? record.textEn
+        : undefined
+  if (text === undefined) return undefined
+
+  // 中文：`11月4日–11月15日` / `11月4日-15日`（分隔符实测有 – — - ~ 至）
+  const zh = /(\d{1,2})月(\d{1,2})日\s*[–—\-~至到]\s*(?:(\d{1,2})月)?(\d{1,2})日/.exec(text)
+  if (zh !== null) {
+    const month = Number(zh[3] ?? zh[1])
+    const day = Number(zh[4])
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) return { month, day }
+  }
+
+  // 英文：`Nov 4 – Nov 15` / `November 4 - November 15`
+  const en = /\b([A-Za-z]{3,9})\.?\s+(\d{1,2})\s*[–—\-~]\s*([A-Za-z]{3,9})\.?\s+(\d{1,2})\b/.exec(text)
+  if (en !== null) {
+    const month = EN_MONTHS[en[3].toLowerCase()]
+    const day = Number(en[4])
+    if (month !== undefined && day >= 1 && day <= 31) return { month, day }
+  }
+  return undefined
+}
+
+/**
+ * `validUntil` 已过时，是否仍算「当天有效」。
+ *
+ * 判据三条同时成立（**故意收得很窄，最多只放宽一天**）：
+ *  1. `validUntil` 落在活动时区的**今天**（`00:00` 结束的那一天）；
+ *  2. 文案里的结束日**也是今天**；
+ *  3. 时区可解析。
+ *
+ * 这样 `hy4`（文案 11/15、validUntil 11/15T00:00）在 11/15 全天有效；
+ * 而 `space-bunny`（文案 10/7、validUntil 10/8T00:00）在 10/8 当天**不会**
+ * 被误判成有效 —— 两种写法各有实例，只有「文案结束日 = validUntil 当天」才放宽。
+ */
+function promotionCoversUntilDay(
+  item: Record<string, unknown>,
+  now: Date,
+  timeZone: unknown,
+  until: number,
+): boolean {
+  const untilDate = zonedDate(new Date(until), timeZone)
+  const today = zonedDate(now, timeZone)
+  if (untilDate === undefined || today === undefined) return false
+  if (untilDate.year !== today.year || untilDate.month !== today.month || untilDate.day !== today.day) return false
+  const end = promotionTextEnd(item)
+  return end !== undefined && end.month === today.month && end.day === today.day
+}
+
 /** 活动是否带任何时间窗口（每日时段或有效期）。 */
 function hasTimeWindow(schedule: PromotionSchedule): boolean {
   return (
@@ -159,7 +273,12 @@ export function promotionActiveNow(item: Record<string, unknown>, now: Date): bo
   const from = typeof schedule.validFrom === 'string' ? Date.parse(schedule.validFrom) : Number.NaN
   const until = typeof schedule.validUntil === 'string' ? Date.parse(schedule.validUntil) : Number.NaN
   if (Number.isFinite(from) && now.getTime() < from) return false
-  if (Number.isFinite(until) && now.getTime() >= until) return false
+  if (Number.isFinite(until) && now.getTime() >= until) {
+    // ⚠️ 边界：`validUntil` 恰好是活动时区 00:00 时，上游活动文案的「至 X 日」
+    //    通常**含当天**，且实测计费也按免费走（见 `promotionCoversUntilDay`）。
+    //    只放宽「validUntil 当天」这一天，过了那天照旧判过期。
+    if (!promotionCoversUntilDay(item, now, schedule.timezone, until)) return false
+  }
 
   if (!Array.isArray(schedule.daily) || schedule.daily.length === 0) return true
   const minutes = zonedMinutes(now, schedule.timezone)

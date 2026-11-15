@@ -384,6 +384,16 @@ export interface TokenUsage {
   reasoningTokens?: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
+  /**
+   * 上游计费回执：本次请求**实际扣的积分**与**折扣前积分**。
+   *
+   * 只有 WorkBuddy 系会下发（`usage.credit` / `usage.original_credit`）。
+   * 用途是给「这句话到底免不免费」提供**实测证据** —— `credit: 0` 且
+   * `originalCredit > 0` 就是「此刻真的免费」，比任何静态配置都可信。
+   * 不参与 DSH 的 token 统计：`llm/adapter.ts` 只挑已知字段透传。
+   */
+  credit?: number
+  originalCredit?: number
 }
 
 /** 非流式响应（网关内部归一化用，DSH 侧一律走流式）。 */
@@ -489,6 +499,14 @@ export interface AdapterContext {
   http: HttpFn
   /** 适配器私有缓存（跨调用存活，落盘）。 */
   cache: AdapterCache
+  /**
+   * 跨重启保留的小型事实存储（落在 `state.json`）。
+   *
+   * 与 {@link cache} 的区别：`cache` 是**进程内**缓存，重启即失；`facts` 用来存
+   * 「实测得到、重算代价高」的事实 —— 例如「某模型上次真实请求扣了 0 积分」。
+   * 只放几百字节级的数据，不要塞模型目录。
+   */
+  facts?: AdapterFacts
   /** 当前时间戳（测试可注入）。 */
   now(): number
   /**
@@ -516,6 +534,12 @@ export interface AdapterCache {
   set<T>(key: string, value: T, ttlMs?: number): void
   delete(key: string): void
   keys(): string[]
+}
+
+/** 跨重启保留的小型事实存储（见 `AdapterContext.facts`）。 */
+export interface AdapterFacts {
+  get<T>(key: string): T | undefined
+  set<T>(key: string, value: T): void
 }
 
 /** 带错误分类的 HTTP 调用。 */

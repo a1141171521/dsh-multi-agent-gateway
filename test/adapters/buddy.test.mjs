@@ -1307,6 +1307,14 @@ function chatCtx(sseBody = 'data: {"choices":[{"delta":{"content":"收到"}}]}\n
         keys: () => [...store.keys()],
       }
     })(),
+    // 跨重启事实：与生产同形（Map 后端），换适配器实例仍读得到。
+    facts: (() => {
+      const store = new Map()
+      return {
+        get: (key) => store.get(key),
+        set: (key, value) => { store.set(key, value) },
+      }
+    })(),
     now: () => 1_760_000_000_000,
   }
   return { ctx, calls }
@@ -1726,6 +1734,59 @@ test('parseModelPromotions：结构不符时返回空 Map（不抛错）', () =>
   assert.equal(parseModelPromotions({}).size, 0)
   assert.equal(parseModelPromotions({ modelPromotions: 'nope' }).size, 0)
   assert.equal(parseModelPromotions({ modelPromotions: [null, 'x', 42] }).size, 0)
+})
+
+// ───────── 促销边界：`validUntil` 恰好落在当天 00:00（hy4 实测） ─────────
+
+test('★ parseModelPromotions：validUntil 当天 00:00 + 文案结束日=当天 → 当天仍免费（hy4 实测）', () => {
+  // 2026-11-15 12:15 真打 hy4free 的计费回执：credit: 0 / original_credit: 0.01
+  // （确实没扣积分）；而配置里 validUntil 停在 11-15T00:00 ——
+  // 活动文案「11月4日–11月15日」才是对的，纯瞬时比较会提前一天显示原价。
+  const make = (now) =>
+    parseModelPromotions(
+      {
+        modelPromotions: [
+          {
+            enabled: true,
+            priority: 200,
+            discount: { discountedCredits: '0x', displayMode: 'replace', factor: 0 },
+            modelIds: ['hy4free'],
+            hover: { textZh: '11月4日–11月15日，每日赠送免费额度，订阅用户享更高配额' },
+            schedule: {
+              timezone: 'Asia/Shanghai',
+              validFrom: '2026-11-04T00:00:00+08:00',
+              validUntil: '2026-11-15T00:00:00+08:00',
+            },
+          },
+        ],
+      },
+      now,
+    )
+  assert.equal(make(new Date('2026-11-15T12:15:00+08:00')).get('hy4free')?.value, 0, '15 日白天仍算活动期')
+  assert.equal(make(new Date('2026-11-15T23:59:00+08:00')).get('hy4free')?.value, 0)
+  assert.equal(make(new Date('2026-11-16T00:01:00+08:00')).size, 0, '16 日必须结束（只放宽一天）')
+})
+
+test('parseModelPromotions：文案结束日早于 validUntil 当天 → 不多放宽（space-bunny 实测）', () => {
+  const promos = parseModelPromotions(
+    {
+      modelPromotions: [
+        {
+          enabled: true,
+          discount: { discountedCredits: '0.50x', factor: 0.5 },
+          modelIds: ['space-bunny'],
+          hover: { textZh: '10月2日-10月7日，享限时折扣。' },
+          schedule: {
+            timezone: 'Asia/Shanghai',
+            validFrom: '2026-10-02T00:00:00+08:00',
+            validUntil: '2026-10-08T00:00:00+08:00',
+          },
+        },
+      ],
+    },
+    new Date('2026-10-08T09:00:00+08:00'),
+  )
+  assert.equal(promos.size, 0, '10-08 当天不该再算活动（文案只到 10-07）')
 })
 
 test('formatCreditsRate：有促销时保留「原价→促销价」两段', () => {
@@ -2224,6 +2285,110 @@ test('★ /v3/config 拉取成功时不把来源标成 fallback', async () => {
     )
   await CN.getModelMetaList(account(), ctx)
   assert.equal(CN.modelListSource(), 'live')
+})
+
+// ── 计费回执纠偏：配置说 0.29，实际扣 0（hy4free 实测） ──
+
+test('★ 计费回执 credit:0 → 模型目录把该模型纠正成免费（hy4free 实测）', async () => {
+  const adapter = new BuddyAdapter(BUDDY_CN)
+  // 真机回执原样：credit 0 / original_credit 0.01 / quota.model hy4。
+  const { ctx } = chatCtx(
+    'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+      + 'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":54,"completion_tokens":8,"total_tokens":62,"credit":0,"original_credit":0.01,"quota":{"model":"hy4","percent":0}}}\n\n'
+      + 'data: [DONE]\n\n',
+  )
+  await drainChat(adapter, ctx, [{ role: 'user', content: 'hi' }], account(), 'hy4free')
+
+  // 目录仍然写着 x0.29（活动配置的 validUntil 已过）——以实际扣费为准。
+  ctx.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        data: {
+          models: [{ id: 'hy4free', name: 'Hy4', credits: 'x0.29', maxInputTokens: 960_000 }],
+          agents: [{ models: ['hy4free'] }],
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  const list = await adapter.getModelMetaList(account(), ctx)
+  const hy = list.find((item) => item.id === 'hy4free')
+  assert.equal(hy.multiplier, 0, '实际没扣积分 → 必须显示免费')
+  assert.equal(hy.free, true)
+  assert.equal(hy.multiplierSource, 'buddy:usage')
+})
+
+test('★ 计费回执 credit>0 → 撤销目录里的「免费」（不知道真倍率就退回未知，不编数字）', async () => {
+  const adapter = new BuddyAdapter(BUDDY_CN)
+  const { ctx } = chatCtx(
+    'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+      + 'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":54,"completion_tokens":8,"total_tokens":62,"credit":0.01,"original_credit":0.01}}\n\n'
+      + 'data: [DONE]\n\n',
+  )
+  await drainChat(adapter, ctx, [{ role: 'user', content: 'hi' }], account(), 'paid-model')
+
+  ctx.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        data: {
+          models: [{ id: 'paid-model', name: 'Paid', credits: 'x0.00' }],
+          agents: [{ models: ['paid-model'] }],
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  const list = await adapter.getModelMetaList(account(), ctx)
+  const item = list.find((entry) => entry.id === 'paid-model')
+  assert.equal(item.free, undefined, '不能再标免费')
+  assert.equal(item.multiplier, undefined, '真倍率未知 → 不写数字')
+})
+
+test('★ 计费事实跨重启保留：换一个适配器实例仍显示免费（「明天还免费」靠它）', async () => {
+  const { ctx } = chatCtx(
+    'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+      + 'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":54,"completion_tokens":8,"total_tokens":62,"credit":0,"original_credit":0.01}}\n\n'
+      + 'data: [DONE]\n\n',
+  )
+  await drainChat(new BuddyAdapter(BUDDY_CN), ctx, [{ role: 'user', content: 'hi' }], account(), 'hy4free')
+
+  // 模拟 DSH 重启：全新适配器实例，同一份 facts 存储（生产里落 state.json）。
+  const afterRestart = new BuddyAdapter(BUDDY_CN)
+  ctx.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        data: {
+          models: [{ id: 'hy4free', name: 'Hy4', credits: 'x0.29', maxInputTokens: 960_000 }],
+          agents: [{ models: ['hy4free'] }],
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  const list = await afterRestart.getModelMetaList(account(), ctx)
+  assert.equal(list.find((item) => item.id === 'hy4free').multiplier, 0, '重启后仍按上次实测的计费显示免费')
+})
+
+test('计费事实 72 小时后过期，回到目录价（不把一次性活动当永久免费）', async () => {
+  const { ctx } = chatCtx(
+    'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+      + 'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":54,"completion_tokens":8,"total_tokens":62,"credit":0,"original_credit":0.01}}\n\n'
+      + 'data: [DONE]\n\n',
+  )
+  await drainChat(new BuddyAdapter(BUDDY_CN), ctx, [{ role: 'user', content: 'hi' }], account(), 'hy4free')
+
+  const later = new BuddyAdapter(BUDDY_CN)
+  const base = ctx.now()
+  ctx.now = () => base + 73 * 60 * 60_000
+  ctx.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        data: {
+          models: [{ id: 'hy4free', name: 'Hy4', credits: 'x0.29' }],
+          agents: [{ models: ['hy4free'] }],
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  const list = await later.getModelMetaList(account(), ctx)
+  assert.equal(list.find((item) => item.id === 'hy4free').multiplier, 0.29, '过期后回到目录价')
 })
 
 // ── issue #6：429 的退避与 requestId ──

@@ -106,6 +106,15 @@ interface OpenAiChunk {
     prompt_cache_hit_tokens?: number
     cache_read_input_tokens?: number
     cache_creation_input_tokens?: number
+    /**
+     * WorkBuddy 的**计费回执**（不在 OpenAI 协议里）：
+     * `credit` = 本次实际扣的积分，`original_credit` = 折扣前积分。
+     * `credit: 0 && original_credit > 0` 是「此刻免费」的实测证据（见 `TokenUsage`）。
+     */
+    credit?: number
+    original_credit?: number
+    /** 免费额度用量（WorkBuddy：`{model, percent, reset_at}`）；付费行没有这个字段。 */
+    quota?: { model?: string; percent?: number; reset_at?: string } | null
   }
   error?: { message?: string; type?: string; code?: string }
   /**
@@ -167,6 +176,13 @@ export function normalizeUsage(raw: OpenAiChunk['usage']): TokenUsage | undefine
   if (cached > 0) usage.cacheReadTokens = cached
   const written = num(raw.cache_creation_input_tokens)
   if (written > 0) usage.cacheWriteTokens = written
+  // 计费回执（WorkBuddy）：原样带上，供适配器判断「此刻是否真的免费」。
+  // 用 `typeof === 'number'` 而不是 `num()`：`num()` 把缺失值变成 0，
+  // 而 0 在这里是**有意义的断言**（免费），不能和「没有该字段」混为一谈。
+  if (typeof raw.credit === 'number' && Number.isFinite(raw.credit)) usage.credit = raw.credit
+  if (typeof raw.original_credit === 'number' && Number.isFinite(raw.original_credit)) {
+    usage.originalCredit = raw.original_credit
+  }
   return usage
 }
 

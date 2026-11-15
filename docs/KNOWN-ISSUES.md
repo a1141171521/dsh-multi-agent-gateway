@@ -13,6 +13,41 @@
 
 ---
 
+## 🟢 #0ad WorkBuddy「Hy4 明明是免费，插件却显示倍率」（2026-11-15，v0.3.13）
+
+**现象**：用户反馈「workbuddy 中 hy4 模型明明是免费，为什么我们这里显示了倍率」。
+插件里 `hy4free` / `hy4std` 两条都显示 `×0.29`，而 WorkBuddy 客户端里 `hy4free` 是 0 积分。
+
+**两条根因（都对上了）**：
+
+| # | 根因 | 证据 |
+|---|---|---|
+| 1 | 活动 `hy4-free-trial-202611` 的 `validUntil` 写成 `2026-11-15T00:00:00+08:00`，比同一块活动文案「11月4日–11月15日」**早一整天**。纯瞬时比较在 11-15 白天就判过期 → 回落到目录价 `credits: "x0.29"` | 真打 `/v3/config`：`hover.textZh = "11月4日–11月15日，每日赠送免费额度…"`，`validUntil = 11-15T00:00` |
+| 2 | `credits` 只是**目录价**，活动/免费额度不一定写进去；只信它就会把「实际不扣积分」的模型显示成付费 | 同一时刻真打 `hy4free`：`usage.credit = 0, original_credit = 0.01, quota.model = "hy4"`；真打 `hy4std`：`credit = 0.01`（付费）。**hy4free 确实免费** |
+
+**修法**：
+
+1. **活动边界按文案放宽一天**（`src/vendor/buddy/buddy-rate.ts`）：`validUntil` 已过时，仅当它落在活动时区的**当天 00:00**、且活动文案的结束日**也是今天**，才判定「当天仍有效」。
+   - `hy4`（文案 11/15、`validUntil` 11/15T00:00）→ 11/15 全天有效；
+   - `space-bunny`（文案 10/7、`validUntil` 10/8T00:00）→ 10/8 当天**不会**被误放宽（两种写法各有实例，只有「文案结束日 = `validUntil` 当天」才放宽）。
+2. **计费回执纠偏**（`src/adapters/buddy.ts` + `src/core/sse.ts` + `src/core/accounts.ts`）：解析 `usage.credit` / `usage.original_credit`，`credit === 0 && original_credit > 0` ⇒ 下次刷新模型目录时把该模型标成 `multiplier: 0 / free: true / multiplierSource: 'buddy:usage'`。事实写入 `ctx.facts`（落 `state.json`），**跨重启保留 72 小时**，每次真实请求刷新时间戳 —— 今天用过并实测免费，明天/后天打开选择器仍显示免费；三天没用则回目录价重新判断。反向也成立：目录写免费但实际扣了钱 ⇒ 撤销「免费」，退回「未知倍率」（不编数字）。
+3. **「测试」按钮也能学到倍率**（`src/runtime.ts`）：探测请求以前看到第一段正文就 `break`，而 WorkBuddy 的计费回执在**流的最后一帧** —— 用户点「测试」永远拿不到倍率（12:43 的 `probes.json` 里 `hy4free=available`，但界面仍是 `×0.29`）。现在拿到首帧后继续等最多 1.5s 收 `usage`，探测结束刷新模型目录即可显示。
+
+**真机验证（WorkBuddy CN 账号，2026-11-15 12:30）**：
+
+```
+hy4free  name=Hy4  multiplier=0     free=true   source=buddy:config  desc=倍率 x0.29→免费
+hy4std   name=Hy4  multiplier=0.29  free=false  source=buddy:config
+```
+
+（上表是活动期内的 `buddy:config` 口径；同一天再发一次真实请求后，`hy4free` 的来源变为 `buddy:usage`，并写入跨重启事实。）
+
+**测试**：`buddy` 142/142、宿主 719/719、客户端 87/87、冒烟通过。
+
+**备注**：`hy4free` / `hy4std` 是上游的「免费档 / 标准档」两条路由，显示名都叫 `Hy4` —— 选择前看倍率即可。
+
+---
+
 ## 🟢 #0ac 外部缺陷报告（0.3.10）核对与修复（2026-11-14，v0.3.12）
 
 来源：用户转来的 `dsh-multi-agent-gateway-0.3.10-defect-report.md`（第三方只读核查）。

@@ -51,6 +51,17 @@ import type { AccountRouter } from '../core/router.js'
  */
 const HOST_RETRY_MAX_DELAY_MS = 30_000
 
+/**
+ * 只保留 DSH 认识的 token 用量字段。
+ *
+ * `credit` / `originalCredit` 是 WorkBuddy 的**计费回执**（见 `TokenUsage`），
+ * 只给插件内部做「免费/付费纠偏」；DSH 的 usage 结构里没有它们，不往外漏。
+ */
+function hostUsage(usage: TokenUsage): TokenUsage {
+  const { credit: _credit, originalCredit: _originalCredit, ...rest } = usage
+  return rest
+}
+
 // ───────────────────────── DSH 侧类型（结构化声明，不 import 宿主包） ─────────────────────────
 //
 // 为什么不 `import type { LlmAdapter } from '@deepseek-ai/dsh-llm'`：
@@ -941,7 +952,7 @@ export function createLlmAdapter(deps: LlmAdapterDeps): {
             // 之后的（Qoder 就是这种）留到循环结束后统一补发，见 `usageYielded`。
             if (!finishSeen) {
               usageYielded = true
-              yield { type: 'usage', usage: event.usage }
+              yield { type: 'usage', usage: hostUsage(event.usage) }
             }
             break
           }
@@ -1027,7 +1038,7 @@ export function createLlmAdapter(deps: LlmAdapterDeps): {
     // finish 之后才到的 usage：补发给 DSH（DSH 侧靠它显示 token 用量）。
     if (usage !== undefined && !usageYielded) {
       usageYielded = true
-      yield { type: 'usage', usage }
+      yield { type: 'usage', usage: hostUsage(usage) }
     }
     // 收到过 finish 就照它报（`tool-calls` / `max-tokens` 的判定在 finishChunk 里）；
     // 没收到过（上游流直接断）则兜一个，DSH 侧才能收尾。

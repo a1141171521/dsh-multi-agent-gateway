@@ -41,6 +41,8 @@ export interface PersistedState {
   models?: Record<string, { fetchedAt: number; source?: string; items: unknown[] }>
   /** 调度游标：`<agentId>:<job>` -> 上次执行时间戳。 */
   schedule?: Record<string, number>
+  /** 适配器跨重启事实（见 `AdapterContext.facts`）。 */
+  facts?: Record<string, unknown>
   /** 路由游标：`<agentId>` -> 上一次轮到的索引。 */
   cursors?: Record<string, number>
 }
@@ -190,6 +192,18 @@ export class AccountManager {
   /** 当前状态的只读快照（写入器用它落盘）。 */
   stateSnapshot(): PersistedState {
     return this.state
+  }
+
+  /** 读一条跨重启事实（见 `AdapterContext.facts`）。 */
+  fact<T>(key: string): T | undefined {
+    return this.state.facts?.[key] as T | undefined
+  }
+
+  /** 写一条跨重启事实（通过 `touchState` 防抖落盘）。 */
+  setFact(key: string, value: unknown): void {
+    this.state.facts = this.state.facts ?? {}
+    this.state.facts[key] = value
+    this.touchState()
   }
 
   // ───────────────────────── 查询 ─────────────────────────
