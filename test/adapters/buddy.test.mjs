@@ -120,6 +120,7 @@ test('能力表按产品区分：国内 checkIn=true，国际 checkIn=false（�
   const intl = capabilitiesFor(BUDDY_INTL)
 
   assert.equal(cn.checkIn, true, '国内版（CodeBuddy）有每日签到')
+  assert.equal(cn.checkInPreferredCron, 'daily-utc8:09:15', '默认签到时刻使用北京时间')
   assert.equal(intl.checkIn, false, '国际版没有签到接口')
 
   // ⚠️ 余额两边都有 —— 「国际版没有签到」不能顺手推出「也查不到余额」。
@@ -131,8 +132,10 @@ test('能力表按产品区分：国内 checkIn=true，国际 checkIn=false（�
   for (const key of ['models', 'chat', 'reasoning']) {
     assert.equal(cn[key], intl[key], `${key} 不应因产品而不同`)
   }
-  assert.equal(cn.tasks, false)
-  assert.equal(intl.tasks, false)
+  assert.equal(cn.tasks, true, '国内版成长中心支持任务接单和领奖')
+  assert.equal(intl.tasks, false, '国际版没有国内成长中心接口')
+  assert.match(cn.notes.tasks, /已接入成长中心任务/)
+  assert.match(intl.notes.tasks, /官方自动结算/)
 
   // notes 必须如实：国际版那句要说清「不会发请求」
   assert.match(intl.notes.checkIn, /没有签到接口/)
@@ -186,7 +189,94 @@ test('国际版 checkIn 在**没有凭证**时也照样零请求（守卫在凭�
   assert.equal(calls.length, 0)
 })
 
-// ───────────────────────── 签到状态解析 ─────────────────────────
+test('国内版签到：状态接口 code=6004 时不再发领取请求并返回限流退避', async () => {
+  const { ctx, calls } = fakeCtx({
+    [CHECKIN_ACTIVITY_STATUS_PATH]: jsonResult({ code: 6004, msg: '请稍后重试' }, 200),
+  })
+  const result = await CN.checkIn(account(), ctx)
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'rate_limit')
+  assert.equal(result.retryAfterMs >= 15 * 60_000, true)
+  assert.equal(calls.length, 1, '状态限流时不能继续发领取请求')
+})
+
+
+
+test('国内版成长中心：只列出未接单与已完成任务，跳过进行中/已领取/锁定项', async () => {
+  const { ctx, calls } = fakeCtx({
+    '/v2/activity/growth/tasks': jsonResult({ code: 0, data: { tasks: [
+      { task_code: 'first_buddy', title: '派出 Buddy', accept_status: 'not_accepted', locked: false },
+      { task_code: 'daily_prompt', title: '完成对话', accept_status: 'completed', reward_credit: 30, locked: false },
+      { task_code: 'claimed', accept_status: 'claimed', locked: false },
+      { task_code: 'progress', accept_status: 'in_progress', locked: false },
+      { task_code: 'locked', accept_status: 'not_accepted', locked: true },
+    ] } }),
+  })
+  const tasks = await CN.fetchAvailableTasks(account(), ctx)
+  assert.deepEqual(tasks.map((task) => task.id), ['accept:first_buddy', 'claim:daily_prompt'])
+  assert.equal(tasks[0].params.action, 'accept')
+  assert.equal(tasks[1].params.action, 'claim')
+  assert.equal(tasks[1].reward, 30)
+  assert.equal(calls[0].method, 'GET')
+})
+
+test('国内版成长中心：接单使用 task_codes 数组，成功结果不冒充已到账积分', async () => {
+  const { ctx, calls } = fakeCtx({
+    '/v2/activity/growth/tasks/accept': (url, init) => {
+      assert.deepEqual(JSON.parse(init.body), { task_codes: ['first_buddy'] })
+      return jsonResult({ code: 0, data: { results: [{ task_code: 'first_buddy', status: 'ok' }] } })
+    },
+  })
+  const result = await CN.executeTask({ id: 'accept:first_buddy', title: '派出 Buddy', kind: 'activity', params: { action: 'accept', taskCode: 'first_buddy' } }, account(), ctx)
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(result.ok, true)
+  assert.equal(result.credits, 0)
+  assert.match(result.message, /等待完成任务进度/)
+})
+
+test('国内版成长中心：领奖按 task_code 路径并优先记录服务端实发积分', async () => {
+  const { ctx, calls } = fakeCtx({
+    '/v2/activity/growth/tasks/daily_prompt/claim': jsonResult({ code: 0, data: { credit: 24 } }),
+  })
+  const result = await CN.executeTask({ id: 'claim:daily_prompt', title: '完成对话', kind: 'activity', reward: 30, params: { action: 'claim', taskCode: 'daily_prompt' } }, account(), ctx)
+  assert.equal(calls[0].method, 'POST')
+  assert.deepEqual(JSON.parse(calls[0].body), {})
+  assert.equal(result.ok, true)
+  assert.equal(result.credits, 24, '实际到账优先于任务列表预计奖励')
+})
+
+test('成长中心：权限错误含“已领取”字样时仍报告失败', async () => {
+  const { ctx } = fakeCtx({
+    '/v2/activity/growth/tasks/daily_prompt/claim': jsonResult({ code: 90009, msg: '该账号无权查询已领取的奖励记录' }, 403, 'auth'),
+  })
+  const result = await CN.executeTask({ id: 'claim:daily_prompt', title: '完成对话', kind: 'activity', params: { action: 'claim', taskCode: 'daily_prompt' } }, account(), ctx)
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'auth')
+  assert.match(result.message, /无权查询/)
+})
+test('成长中心：HTTP 200 但字符串非零业务码不能记为成功', async () => {
+  const { ctx } = fakeCtx({
+    '/v2/activity/growth/tasks/daily_prompt/claim': jsonResult({ code: '50001', msg: '活动已结束' }, 200),
+  })
+  const result = await CN.executeTask({ id: 'claim:daily_prompt', title: '完成对话', kind: 'activity', params: { action: 'claim', taskCode: 'daily_prompt' } }, account(), ctx)
+  assert.equal(result.ok, false)
+  assert.match(result.message, /活动已结束/)
+})
+
+test('成长中心：接单响应缺少对应任务回执不能记为成功', async () => {
+  const { ctx } = fakeCtx({
+    '/v2/activity/growth/tasks/accept': jsonResult({ code: 0, data: { results: [] } }, 200),
+  })
+  const result = await CN.executeTask({ id: 'accept:first_buddy', title: '派出 Buddy', kind: 'activity', params: { action: 'accept', taskCode: 'first_buddy' } }, account(), ctx)
+  assert.equal(result.ok, false)
+  assert.match(result.message, /没有对应任务回执/)
+})
+test('国际版成长中心任务：明确不支持且不发上游请求', async () => {
+  const { ctx, calls } = fakeCtx({})
+  assert.equal(INTL.capabilities.tasks, false)
+  assert.deepEqual(await INTL.fetchAvailableTasks(account({ token: 'fixture-token' }), ctx), [])
+  assert.equal(calls.length, 0)
+})
 
 test('parseCheckinStatus：解析 checkin-activity-status 的单层 data', () => {
   // 字段名逐条来自参考实现 credits.ts 的 fetchCheckinStatus（抓包字段名）。
@@ -331,6 +421,19 @@ test('国内版签到：状态说今天已签 → ok:true、credits:0，且**不
   assert.ok(calls[0].url.endsWith(CHECKIN_ACTIVITY_STATUS_PATH))
 })
 
+test('国内版签到：字符串 code="0" 与数值 0 同口径，不重复领取', async () => {
+  const { ctx, calls } = fakeCtx({
+    [CHECKIN_ACTIVITY_STATUS_PATH]: jsonResult({
+      code: '0',
+      data: { active: true, today_checked_in: true, today_credit: 100 },
+    }),
+    [DAILY_CHECKIN_PATH]: jsonResult({ code: 0, data: { credit: 100 } }),
+  })
+  const result = await CN.checkIn(account(), ctx)
+  assert.equal(result.ok, true)
+  assert.equal(result.credits, 0)
+  assert.equal(calls.length, 1, '字符串 code=0 也必须命中今天已签到并短路')
+})
 test('国内版签到：活动未开启 → 不发领取请求，也不说「已领取」', async () => {
   const { ctx, calls } = fakeCtx({
     [CHECKIN_ACTIVITY_STATUS_PATH]: jsonResult({

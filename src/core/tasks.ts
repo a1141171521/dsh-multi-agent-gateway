@@ -105,8 +105,29 @@ export function taskKey(agentId: string, accountId: string, taskId: string, at: 
   return `task:${agentId}:${accountId}:${taskId}:${utc8DateString(at)}`
 }
 
+export interface TaskRunOutcome {
+  attempted: number
+  succeeded: number
+  credits: number
+  message: string
+}
+
+export interface CheckInExecution {
+  ok: boolean
+  supported: boolean
+  credits: number
+  message: string
+  coversToday: boolean
+  actionRequired: boolean
+  /** 今天已记账（幂等命中或本轮确认覆盖今天）。 */
+  recorded: boolean
+  retryAfterMs?: number
+}
+
 export class TaskEngine {
   private readonly deps: TaskEngineDeps
+  private readonly checkInsInFlight = new Map<string, Promise<CheckInExecution>>()
+  private readonly taskRunsInFlight = new Map<string, Promise<TaskRunOutcome>>()
   private readonly now: () => number
   /** 每个账号的活动任务运行状态（进程内）。 */
   private readonly states = new Map<string, AccountTaskStatus>()
@@ -199,12 +220,19 @@ export class TaskEngine {
    * 流程：拉列表 → 过滤今天已领过的 → 逐个执行（带重试）→ 记账。
    * 连续失败达到 `maxFailures` 会把**该账号**的自动任务临时暂停（任务书要求）。
    */
-  async runForAccount(account: AccountRecord, signal?: AbortSignal): Promise<{
-    attempted: number
-    succeeded: number
-    credits: number
-    message: string
-  }> {
+  async runForAccount(account: AccountRecord, signal?: AbortSignal, manual = false): Promise<TaskRunOutcome> {
+    const existing = this.taskRunsInFlight.get(account.id)
+    if (existing !== undefined) return { attempted: 0, succeeded: 0, credits: 0, message: '该账号已有任务轮次执行中，本轮已合并跳过' }
+    const pending = this.runForAccountOnce(account, signal, manual)
+    this.taskRunsInFlight.set(account.id, pending)
+    try {
+      return await pending
+    } finally {
+      if (this.taskRunsInFlight.get(account.id) === pending) this.taskRunsInFlight.delete(account.id)
+    }
+  }
+
+  private async runForAccountOnce(account: AccountRecord, signal?: AbortSignal, manual = false): Promise<TaskRunOutcome> {
     const adapter = this.deps.adapterOf(account.agentId)
     const ctx = this.deps.contextOf(account.agentId)
     if (adapter === undefined || ctx === undefined || !adapter.capabilities.tasks) {
@@ -214,7 +242,7 @@ export class TaskEngine {
     if (state.paused) {
       return { attempted: 0, succeeded: 0, credits: 0, message: state.pausedReason ?? '该账号的自动任务处于暂停中' }
     }
-    if (!this.enabledFor(account)) {
+    if (!manual && !this.enabledFor(account)) {
       return { attempted: 0, succeeded: 0, credits: 0, message: '该账号未开启自动任务' }
     }
 
@@ -255,9 +283,11 @@ export class TaskEngine {
     state.ok = succeeded > 0 || pending.length === 0
     state.creditsTotal += credits
     state.lastMessage =
-      pending.length === 0
-        ? `没有待做的任务（共 ${filtered.length} 个，今天都已领过）`
-        : `执行 ${attempted} 个，成功 ${succeeded} 个，积分 +${credits}`
+      filtered.length === 0
+        ? '当前没有可接单或领奖的活动任务'
+        : pending.length === 0
+          ? `没有待做的任务（共 ${filtered.length} 个，今天都已领过）`
+          : `执行 ${attempted} 个，成功 ${succeeded} 个，积分 +${credits}`
     if (succeeded > 0) state.failures = 0
     return { attempted, succeeded, credits, message: state.lastMessage }
   }
@@ -352,21 +382,23 @@ export class TaskEngine {
    *
    * 并发受 `tasks.concurrency` 限制（**防止短时间大量请求触发上游风控**）。
    */
-  async runBatch(agentId: string, signal?: AbortSignal): Promise<{
+  async runBatch(agentId: string, signal?: AbortSignal, manual = false): Promise<{
     accounts: number
     attempted: number
     succeeded: number
     credits: number
     details: Array<{ accountId: string; message: string }>
   }> {
-    const targets = this.deps.accounts.byAgent(agentId).filter((account) => account.enabled && this.enabledFor(account))
+    const targets = this.deps.accounts
+      .byAgent(agentId)
+      .filter((account) => account.enabled && (manual || this.enabledFor(account)))
     const details: Array<{ accountId: string; message: string }> = []
     let attempted = 0
     let succeeded = 0
     let credits = 0
 
     const runnable = targets.map((account) => async () => {
-      const outcome = await this.semaphore.run(() => this.runForAccount(account, signal))
+      const outcome = await this.semaphore.run(() => this.runForAccount(account, signal, manual))
       attempted += outcome.attempted
       succeeded += outcome.succeeded
       credits += outcome.credits
@@ -395,18 +427,7 @@ export class TaskEngine {
    * 拿它记账会让当天刷新后再也不去领，**每天静默漏掉一份额度**。
    * 详见 `core/types.ts` 的 `CheckInResult.coversToday`。
    */
-  async checkIn(account: AccountRecord, options: { force?: boolean } = {}): Promise<{
-    ok: boolean
-    supported: boolean
-    credits: number
-    message: string
-    /** 见 `CheckInResult.coversToday`。 */
-    coversToday: boolean
-    /** 见 `CheckInResult.actionRequired`。 */
-    actionRequired: boolean
-    /** 今天已记账（幂等命中或本轮确认覆盖今天）。 */
-    recorded: boolean
-  }> {
+  async checkIn(account: AccountRecord, options: { force?: boolean } = {}): Promise<CheckInExecution> {
     const adapter = this.deps.adapterOf(account.agentId)
     const ctx = this.deps.contextOf(account.agentId)
     if (adapter === undefined || ctx === undefined) {
@@ -417,7 +438,7 @@ export class TaskEngine {
         ok: true,
         supported: false,
         credits: 0,
-        message: '该 Agent 的上游没有每日签到接口（不是故障）',
+        message: adapter.capabilities.notes?.checkIn ?? '该 Agent 的上游没有每日签到接口（不是故障）',
         coversToday: false,
         actionRequired: false,
         recorded: false,
@@ -436,6 +457,24 @@ export class TaskEngine {
         recorded: true,
       }
     }
+    const existing = this.checkInsInFlight.get(key)
+    if (existing !== undefined) return existing
+    const pending = this.executeCheckIn(account, adapter, ctx, key, at)
+    this.checkInsInFlight.set(key, pending)
+    try {
+      return await pending
+    } finally {
+      this.checkInsInFlight.delete(key)
+    }
+  }
+
+  private async executeCheckIn(
+    account: AccountRecord,
+    adapter: AgentAdapter,
+    ctx: AdapterContext,
+    key: string,
+    at: number,
+  ): Promise<CheckInExecution> {
     try {
       const result = await adapter.checkIn(account, ctx)
       // ⚠️ 只有「覆盖今天」的成功才记档。`coversToday === false` 时**故意不记**，
@@ -466,7 +505,7 @@ export class TaskEngine {
       if (!coversToday) {
         // 单独记一条：这是「今天还没真正处理」的信号，排查漏领时靠它。
         this.deps.log.info(
-          `[${account.agentId}] ${account.label} 本轮结果不覆盖今天（今天尚未记账，稍后会重试）`,
+          `[${account.agentId}] ${account.label} 本轮结果不覆盖今天（今天尚未记账）`,
           result.message ?? '',
         )
       }
@@ -478,6 +517,7 @@ export class TaskEngine {
         coversToday,
         actionRequired: result.actionRequired === true,
         recorded,
+        ...(result.retryAfterMs === undefined ? {} : { retryAfterMs: result.retryAfterMs }),
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

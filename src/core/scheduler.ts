@@ -23,6 +23,14 @@
  */
 
 import type { Logger } from './types.js'
+import { UTC8_OFFSET_MS } from './time.js'
+
+const MINUTE_MS = 60_000
+const DAY_MS = 24 * 60 * MINUTE_MS
+
+function utc8DayStart(at: number): number {
+  return Math.floor((at + UTC8_OFFSET_MS) / DAY_MS) * DAY_MS - UTC8_OFFSET_MS
+}
 
 /** cron 字段的允许范围（索引对应 `[分, 时, 日, 月, 周]`）。 */
 const RANGES: Array<[number, number]> = [
@@ -49,7 +57,13 @@ export interface ParsedInterval {
   source: string
 }
 
-export type ParsedSchedule = ParsedCron | ParsedInterval
+export interface ParsedDailyUtc8 {
+  kind: 'daily-utc8'
+  minuteOfDay: number
+  source: string
+}
+
+export type ParsedSchedule = ParsedCron | ParsedInterval | ParsedDailyUtc8
 
 /** 解析一段 cron 字段。 */
 function parseField(text: string, range: [number, number], label: string): CronField {
@@ -97,6 +111,13 @@ export function parseSchedule(expression: string): ParsedSchedule {
     if (!Number.isFinite(seconds) || seconds < 30) throw new Error(`间隔至少 30 秒：${text}`)
     return { kind: 'interval', seconds, source: text }
   }
+  const daily = /^daily-utc8:(\d{2}):(\d{2})$/.exec(text)
+  if (daily !== null) {
+    const hour = Number(daily[1])
+    const minute = Number(daily[2])
+    if (hour > 23 || minute > 59) throw new Error(`北京时间不合法：${text}`)
+    return { kind: 'daily-utc8', minuteOfDay: hour * 60 + minute, source: text }
+  }
   const parts = text.split(/\s+/)
   if (parts.length !== 5 && parts.length !== 6) {
     throw new Error(`时间表达式要 5 段（分 时 日 月 周）、6 段（秒 分 时 日 月 周）或 every:<秒>：${text}`)
@@ -118,6 +139,10 @@ export function parseSchedule(expression: string): ParsedSchedule {
 /** 某个时间戳是否命中（分钟粒度 + 秒粒度的近似：命中即认为「这一分钟内该跑」）。 */
 export function matches(schedule: ParsedSchedule, at: Date): boolean {
   if (schedule.kind === 'interval') return true
+  const timestamp = at.getTime()
+  if (schedule.kind === 'daily-utc8') {
+    return Math.floor((timestamp - utc8DayStart(timestamp)) / MINUTE_MS) === schedule.minuteOfDay
+  }
   const probes: Array<[CronField, number]> = [
     [schedule.fields[0], at.getMinutes()],
     [schedule.fields[1], at.getHours()],
@@ -183,17 +208,19 @@ export function isDue(
   firstRunAt?: number,
   catchUpMs = 0,
 ): boolean {
-  if (lastRun === 0) {
-    return firstRunAt === undefined ? true : at >= firstRunAt
+  if (schedule.kind === 'daily-utc8') {
+    const dueAt = utc8DayStart(at) + schedule.minuteOfDay * MINUTE_MS
+    // 只补今天的时段，晚上启动也不会掉回昨天的计划。
+    return at >= dueAt && lastRun < dueAt && (firstRunAt === undefined || at >= firstRunAt)
   }
+  if (firstRunAt !== undefined && at < firstRunAt) return false
+  if (lastRun === 0) return firstRunAt === undefined ? true : at >= firstRunAt
   if (schedule.kind === 'interval') {
     return at - lastRun >= schedule.seconds * 1000
   }
-  if (Math.floor(at / 60_000) === Math.floor(lastRun / 60_000)) return false
+  if (lastRun !== 0 && Math.floor(at / MINUTE_MS) === Math.floor(lastRun / MINUTE_MS)) return false
   if (matches(schedule, new Date(at))) return true
   if (catchUpMs <= 0) return false
-  // 启动错峰没到就别抢跑（否则一堆 job 在重启瞬间同时打上游）。
-  if (firstRunAt !== undefined && at < firstRunAt) return false
   const previous = previousMatch(schedule, at, catchUpMs)
   return previous !== undefined && previous > lastRun
 }
@@ -209,7 +236,11 @@ export interface JobDefinition {
   /** 账号 id（账号级 job 才有）。 */
   accountId?: string
   /** 真正的执行体。返回一句人话结论（进日志）。 */
-  run(signal: AbortSignal): Promise<string>
+  run(signal: AbortSignal, at: number): Promise<string>
+  /** 未到期的补跑暂时覆盖原计划。 */
+  retryAt?(at: number): number | undefined
+  /** 需要在中断后补跑的任务，结束时才存上次执行时间。 */
+  persistOnCompletion?: boolean
   /** 启动后首次执行的延迟（毫秒），用于错峰。 */
   firstRunDelayMs?: number
   /**
@@ -269,6 +300,7 @@ export class Scheduler {
   private readonly jobs = new Map<string, JobDefinition>()
   private readonly status = new Map<string, JobStatus>()
   private readonly parsed = new Map<string, ParsedSchedule>()
+  private readonly inFlight = new Set<string>()
   private readonly options: SchedulerOptions
   private readonly tickMs: number
   private readonly maxFailures: number
@@ -320,7 +352,9 @@ export class Scheduler {
 
   /** 当前全部 job 状态（UI 数据源）。 */
   snapshot(): JobStatus[] {
-    return [...this.status.values()].sort((left, right) => left.key.localeCompare(right.key))
+    return [...this.status.values()]
+      .filter((status) => this.jobs.has(status.key))
+      .sort((left, right) => left.key.localeCompare(right.key))
   }
 
   /** 有没有注册 job。 */
@@ -359,9 +393,12 @@ export class Scheduler {
 
   /** 跑一轮（测试可直接调用，不用等 tick）。 */
   async runOnce(): Promise<Array<{ key: string; ok: boolean; message: string }>> {
-    const at = this.now()
     const results: Array<{ key: string; ok: boolean; message: string }> = []
+    const signal = this.controller?.signal ?? new AbortController().signal
     for (const [key, job] of this.jobs) {
+      if (signal.aborted) break
+      if (this.inFlight.has(key)) continue
+      const at = this.now()
       const schedule = this.parsed.get(key)
       if (schedule === undefined) continue
       const status = this.status.get(key)
@@ -377,13 +414,16 @@ export class Scheduler {
       const firstDelay = job.firstRunDelayMs ?? 0
       const firstRunAt = this.startedAt + firstDelay
       const catchUpMs = job.catchUpMs ?? this.defaultCatchUpMs
-      if (!isDue(schedule, status.lastRun, at, firstRunAt, catchUpMs)) continue
+      const retryAt = job.retryAt?.(at)
+      if (retryAt !== undefined ? at < retryAt || at < firstRunAt : !isDue(schedule, status.lastRun, at, firstRunAt, catchUpMs)) continue
 
+      const runSignal = this.controller?.signal ?? new AbortController().signal
+      this.inFlight.add(key)
       status.lastRun = at
       status.runs += 1
-      this.options.setLastRun(key, at)
       try {
-        const message = await job.run(this.controller?.signal ?? new AbortController().signal)
+        if (job.persistOnCompletion !== true) this.options.setLastRun(key, at)
+        const message = await job.run(runSignal, at)
         status.lastResult = message
         status.failures = 0
         delete status.lastError
@@ -402,6 +442,9 @@ export class Scheduler {
           status.pausedReason = `连续失败 ${status.failures} 次，暂停 ${Math.round(this.cooldownMs / 60000)} 分钟`
           this.log.error(`定时任务已暂停：${job.title}`, status.pausedReason)
         }
+      } finally {
+        this.inFlight.delete(key)
+        if (job.persistOnCompletion === true && !runSignal.aborted) this.options.setLastRun(key, at)
       }
     }
     return results

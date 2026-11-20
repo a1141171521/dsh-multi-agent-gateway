@@ -28,6 +28,7 @@ import {
   BILLING_BUSINESS_CODE,
 } from '../lib/core/queue.js'
 import { unwrapQoderEnvelopeStream } from '../lib/vendor/qoder/qoder-envelope.js'
+import { GatewayRuntime } from '../lib/runtime.js'
 import { parseSchedule, matches, isDue, previousMatch, Scheduler } from '../lib/core/scheduler.js'
 import { AccountManager } from '../lib/core/accounts.js'
 import { AccountRouter, penaltyMsFor, RETRY_AFTER_CAP_MS, QUOTA_COOLDOWN_MS, AUTH_COOLDOWN_MS, RISK_CONTROL_COOLDOWN_MS } from '../lib/core/router.js'
@@ -679,6 +680,33 @@ test('parseSchedule：写错就抛（不静默）', () => {
   assert.throws(() => parseSchedule('99 8 * * *'), /超出范围/)
 })
 
+test('签到补跑：同日已有计划或已尝试的补签事实不会被手动失败覆盖', () => {
+  const at = Date.parse('2026-11-20T18:00:00+08:00')
+  for (const attempted of [false, true]) {
+    const writes = []
+    const runtime = Object.create(GatewayRuntime.prototype)
+    runtime.accounts = {
+      fact: () => ({ at: at + 15 * 60_000, attempted }),
+      setFact: (...args) => writes.push(args),
+    }
+    runtime.logger = { info() {} }
+    runtime.planCheckInRetry('checkin-retry:workbuddy:account-1', { label: '测试账号' }, at, 30 * 60_000)
+    assert.equal(writes.length, 0, attempted ? '已尝试过的当天预算保持耗尽' : '原始补签时间保持不变')
+  }
+})
+test('WorkBuddy 默认签到：固定按北京时间执行，错过后仍在当天补跑一次', () => {
+  const schedule = parseSchedule('daily-utc8:09:15')
+  const yesterday = Date.parse('2026-11-19T09:15:00+08:00')
+  const today = Date.parse('2026-11-20T09:15:00+08:00')
+  assert.equal(matches(schedule, new Date(today)), true)
+  assert.equal(matches(schedule, new Date(today + 60_000)), false)
+  assert.equal(isDue(schedule, yesterday, Date.parse('2026-11-20T09:14:00+08:00')), false)
+  assert.equal(isDue(schedule, yesterday, Date.parse('2026-11-20T09:16:00+08:00')), true)
+  assert.equal(isDue(schedule, yesterday, Date.parse('2026-11-20T22:00:00+08:00')), true)
+  assert.equal(isDue(schedule, today + 1_000, Date.parse('2026-11-20T22:00:00+08:00')), false)
+  assert.equal(isDue(schedule, today, Date.parse('2026-11-21T09:15:00+08:00')), true)
+  assert.equal(parseSchedule('every:600').source, 'every:600', '其他间隔任务保持原有表达式')
+})
 test('matches：每天 08:30 只在这一分钟命中', () => {
   const schedule = parseSchedule('30 8 * * *')
   assert.equal(matches(schedule, new Date(2026, 0, 1, 8, 30)), true)
@@ -696,6 +724,7 @@ test('isDue：间隔任务与首次执行错峰', () => {
   const schedule = parseSchedule('every:600')
   assert.equal(isDue(schedule, 0, 1000, 5000), false)
   assert.equal(isDue(schedule, 0, 6000, 5000), true)
+  assert.equal(isDue(schedule, 0, 1000), true, '旧有的首次执行语义保持为立即可跑')
   assert.equal(isDue(schedule, 1000, 1000 + 599_000), false)
   assert.equal(isDue(schedule, 1000, 1000 + 600_000), true)
 })

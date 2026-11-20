@@ -23,7 +23,8 @@ import type { LoginPollResult, LoginStartResult } from './core/login.js'
 import { fileURLToPath } from 'node:url'
 import { AccountRouter } from './core/router.js'
 import { Scheduler } from './core/scheduler.js'
-import { TaskEngine } from './core/tasks.js'
+import { TaskEngine, checkInKey, type CheckInExecution } from './core/tasks.js'
+import { utc8DateString } from './core/time.js'
 import { AdapterRegistry } from './core/registry.js'
 import { LogRing, createLogger } from './core/logger.js'
 import { redactDeep } from './core/crypto.js'
@@ -845,42 +846,41 @@ export class GatewayRuntime {
       // ① 每日签到（账号级）
       if (adapter.capabilities.checkIn) {
         for (const [index, account] of accounts.entries()) {
-          if (!(account.autoCheckIn ?? config.checkIn.enabled)) continue
+          if (!this.tasks.checkInEnabledFor(account)) continue
           effective += 1
+          const retryKey = `checkin-retry:${agentId}:${account.id}`
+          const confirmed = (at: number): boolean => this.accounts.lastRun(checkInKey(agentId, account.id, at)) !== 0
           this.scheduler.register({
             key: `checkin:${agentId}:${account.id}`,
             title: `${adapter.name} · ${account.label} · 每日签到`,
-            // 用户没自定义（仍是默认的「每天一次」）时，优先用适配器声明的时刻：
-            // `every:86400` 是从**启动时刻**起算的，装在 00:50 的机器就每天 00:50 跑，
-            // 而 Qoder 的活动 10:00 才刷新 —— 那样永远都是「尚未刷新」。
-            schedule:
-              config.checkIn.cron === 'every:86400' && adapter.capabilities.checkInPreferredCron !== undefined
-                ? adapter.capabilities.checkInPreferredCron
-                : config.checkIn.cron,
+            schedule: config.checkIn.cron === 'every:86400'
+              ? adapter.capabilities.checkInPreferredCron ?? config.checkIn.cron
+              : config.checkIn.cron,
             accountId: account.id,
             firstRunDelayMs: (offsetBase + index * 5) * 1000,
-            /**
-             * 停机补跑：**cron 签到最怕「那一分钟进程不在」**。
-             *
-             * 2026-11-14 真实事故：Qoder 的三个账号都用 `30 10 * * *`，10:30 前后
-             * 用户在装插件、DSH 被重启，那一分钟没有任何 tick —— 三个号当天全部没签到，
-             * 而任务日志里一条记录都没有（看起来像「任务不存在」）。
-             *
-             * 12 小时窗口覆盖「白天重启一次」；当天已经领过的账号会被上游的
-             * `replayed: true` 幂等挡住，补跑不会重复发积分。
-             */
             catchUpMs: 12 * 60 * 60_000,
-            run: async () => {
-              const outcome = await this.tasks.checkIn(account)
-              // 定时签到同样刷新额度，界面上「今日已领」与数字才对得上。
-              if (outcome.ok && adapter.capabilities.quota) {
-                try {
-                  await this.fetchQuota(account)
-                } catch {
-                  // 额度刷新失败不影响签到结论
+            persistOnCompletion: true,
+            retryAt: (at) => {
+              const retry = this.checkInRetryOf(retryKey, at)
+              return !confirmed(at) && retry?.attempted === false ? retry.at : undefined
+            },
+            run: async (signal, at) => {
+              const current = this.accounts.get(account.id)
+              if (signal.aborted || !current?.enabled || !this.isAgentActive(agentId) || !this.tasks.checkInEnabledFor(current)) {
+                return '自动签到已关闭，跳过'
+              }
+              if (confirmed(at)) return '今天已经签过了'
+              const retry = this.checkInRetryOf(retryKey, at)
+              const outcome = await this.tasks.checkIn(current)
+              if (!signal.aborted) {
+                if (retry?.attempted === false) {
+                  this.accounts.setFact(retryKey, { at: retry.at, attempted: true })
+                } else if (retry === undefined && !outcome.recorded && outcome.supported && !outcome.actionRequired) {
+                  this.planCheckInRetry(retryKey, current, at, outcome.retryAfterMs)
                 }
               }
-              this.planCheckInRetry(`checkin:${agentId}:${account.id}`, account, outcome)
+              if (!outcome.ok && outcome.supported) throw new Error(outcome.message)
+              if (outcome.recorded && !signal.aborted && adapter.capabilities.quota) await this.fetchQuota(current)
               return outcome.message
             },
           })
@@ -973,51 +973,25 @@ export class GatewayRuntime {
     this.logger.info(`定时任务计划已生成：${effective} 条（共 ${this.scheduler.size} 个 job）`)
   }
 
-  /** 停掉一切。 */
-  /** checkin job key → 补签定时器（同一天只留一个）。 */
-  private readonly checkInRetries = new Map<string, ReturnType<typeof setTimeout>>()
+  private checkInRetryOf(key: string, at: number): { at: number; attempted: boolean } | undefined {
+    const retry = this.accounts.fact<{ at: number; attempted: boolean }>(key)
+    return retry && Number.isFinite(retry.at) && utc8DateString(retry.at) === utc8DateString(at) ? retry : undefined
+  }
 
-  /**
-   * 「还没到刷新时刻」时当天补签一次。
-   *
-   * 为什么必须有：签到 job 的默认 schedule 是 `every:86400`，从**插件启动时刻**
-   * 起算 —— 用户装在一个早于刷新点（Qoder 是 10:00 UTC+8）的时刻，就会**每天
-   * 都早一步**，`coversToday:false` 只说明「今天还没算签」，但没人会再跑一次，
-   * 于是表现为「签到一直不生效」。适配器在结果里给 `retryAfterMs`，这里兑现它。
-   *
-   * 同一天只补一次（同一个 key 只留一个定时器），避免反复失败时堆积。
-   */
-  private planCheckInRetry(
-    key: string,
-    account: AccountRecord,
-    outcome: { retryAfterMs?: number; message?: string },
-  ): void {
-    if (outcome.retryAfterMs === undefined || outcome.retryAfterMs <= 0) return
-    if (this.checkInRetries.has(key)) return
-    // 上限 12 小时：迟到太多还不如等下一个周期，别把定时器挂一整天。
-    const delay = Math.min(outcome.retryAfterMs, 12 * 60 * 60 * 1000)
-    const timer = setTimeout(() => {
-      this.checkInRetries.delete(key)
-      void this.tasks.checkIn(account).catch((error: unknown) => {
-        this.logger.warn(
-          '补签失败',
-          `${account.label}：${error instanceof Error ? error.message : String(error)}`,
-        )
-      })
-    }, delay)
-    timer.unref?.()
-    this.checkInRetries.set(key, timer)
-    this.logger.info(
-      `签到未到位，${Math.round(delay / 60_000)} 分钟后补一次`,
-      `${account.label}：${outcome.message ?? ''}`,
-    )
+  private planCheckInRetry(key: string, account: AccountRecord, startedAt: number, delay: number | undefined): void {
+    if (delay === undefined || !Number.isFinite(delay) || delay <= 0) return
+    const existing = this.checkInRetryOf(key, startedAt)
+    if (existing !== undefined) return
+    const at = Date.now() + delay
+    // 补签只处理当天；不能为了赶在午夜之前而缩短上游要求的等待。
+    if (utc8DateString(at) !== utc8DateString(startedAt)) return
+    this.accounts.setFact(key, { at, attempted: false })
+    this.logger.info(`签到未到位，${Math.ceil(delay / 60_000)} 分钟后补一次`, account.label)
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    for (const timer of this.checkInRetries.values()) clearTimeout(timer)
-    this.checkInRetries.clear()
     this.scheduler.stop()
     this.stateWriter.flush()
     try {
@@ -1105,7 +1079,7 @@ export class GatewayRuntime {
   // ───────────────────────── 签到 / 任务 ─────────────────────────
 
   /** 手动/定时跑签到。 */
-  async runCheckIn(options: { agentId?: string; accountId?: string; force?: boolean }): Promise<unknown[]> {
+  async runCheckIn(options: { agentId?: string; accountId?: string; force?: boolean }): Promise<CheckInExecution[]> {
     const targets =
       options.accountId !== undefined
         ? [this.accounts.get(options.accountId)].filter((item): item is AccountRecord => item !== undefined)
@@ -1115,6 +1089,9 @@ export class GatewayRuntime {
     const out: unknown[] = []
     for (const account of targets) {
       const outcome = await this.tasks.checkIn(account, { force: options.force === true })
+      if (outcome.supported && !outcome.recorded && !outcome.actionRequired && this.tasks.checkInEnabledFor(account)) {
+        this.planCheckInRetry(`checkin-retry:${account.agentId}:${account.id}`, account, Date.now(), outcome.retryAfterMs)
+      }
       // 签到后顺手刷新额度快照：否则用户点完「签到」看到积分数字没变，会以为没生效
       // （2026-11-11 用户报障：「点了签到还是不行」——其实那一刻的额度已经加上了）。
       if (outcome.ok && this.registry.get(account.agentId)?.capabilities.quota === true) {
@@ -1139,6 +1116,7 @@ export class GatewayRuntime {
         // 否则用户以为「已签到」而实际上什么都没领到。
         coversToday: outcome.coversToday,
         recorded: outcome.recorded,
+        ...(outcome.retryAfterMs === undefined ? {} : { retryAfterMs: outcome.retryAfterMs }),
       })
     }
     return out
@@ -1150,7 +1128,20 @@ export class GatewayRuntime {
     const targets = agentId === undefined ? this.registry.ids() : [agentId]
     for (const id of targets) {
       const adapter = this.registry.get(id)
-      if (adapter === undefined || !adapter.capabilities.tasks) continue
+      if (adapter === undefined) continue
+      if (!adapter.capabilities.tasks) {
+        if (agentId !== undefined) {
+          const accounts = this.accounts.byAgent(id).filter((account) => account.enabled)
+          out.push(...accounts.map((account) => ({
+            accountId: account.id,
+            agentId: id,
+            label: account.label,
+            tasks: [],
+            error: adapter.capabilities.notes?.tasks ?? `「${adapter.name}」没有已接入的活动任务`,
+          })))
+        }
+        continue
+      }
       const accounts = this.accounts.byAgent(id).filter((account) => account.enabled)
       for (const account of accounts) {
         const ctx = this.contextOf(id)
@@ -1185,7 +1176,12 @@ export class GatewayRuntime {
     if (options.accountId !== undefined) {
       const account = this.accounts.get(options.accountId)
       if (account === undefined) return { ok: false, error: `账号不存在：${options.accountId}` }
-      const outcome = await this.tasks.runForAccount(account)
+      const adapter = this.registry.get(account.agentId)
+      if (adapter?.capabilities.tasks !== true) {
+        return { ok: false, supported: false, error: adapter?.capabilities.notes?.tasks ?? `「${adapter?.name ?? account.agentId}」没有已接入的活动任务。` }
+      }
+      const outcome = await this.tasks.runForAccount(account, undefined, true)
+      if (outcome.succeeded > 0 && adapter.capabilities.quota) await this.fetchQuota(account)
       return { ok: true, accounts: 1, ...outcome, details: [{ accountId: account.id, message: outcome.message }] }
     }
     const targets =
@@ -1194,7 +1190,14 @@ export class GatewayRuntime {
         : [options.agentId]
     const merged = { accounts: 0, attempted: 0, succeeded: 0, credits: 0, details: [] as Array<{ accountId: string; message: string }> }
     for (const id of targets) {
-      const outcome = await this.tasks.runBatch(id)
+      const adapter = this.registry.get(id)
+      if (adapter?.capabilities.tasks !== true) {
+        return { ok: false, supported: false, error: adapter?.capabilities.notes?.tasks ?? `「${adapter?.name ?? id}」没有已接入的活动任务。` }
+      }
+      const outcome = await this.tasks.runBatch(id, undefined, true)
+      if (outcome.succeeded > 0 && adapter.capabilities.quota) {
+        for (const account of this.accounts.byAgent(id).filter((item) => item.enabled)) await this.fetchQuota(account)
+      }
       merged.accounts += outcome.accounts
       merged.attempted += outcome.attempted
       merged.succeeded += outcome.succeeded

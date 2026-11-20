@@ -1523,6 +1523,6 @@ hy4-preview              credits="x0.29"
   `src/config.ts` 的 `DEFAULT_VISIBLE_AGENTS` 即可。
 - **宿主端 `addAccount` / `setCredentials` 端点仍在**（`src/index.ts`），
   但界面已没有手动填 token / cookie 的入口 —— 保留给脚本用。
-- **WorkBuddy 的签到 / 额度**上游没有公开接口，明确回报「不支持」。
+- **WorkBuddy**：国内版支持每日签到和成长中心基础任务接单/领奖；旅行礼物、补登、连登兑换等尚未覆盖。国内版与国际版均可查询积分余额；国际版每日活跃奖励由官方自动结算。
 - 改完 `src/` **必须先跑 `node scripts/build.mjs`** 再提交：`lib/` 是提交进仓库的
   构建产物，安装时不重新构建。`node scripts/build.mjs --check` 校验是否漂移。

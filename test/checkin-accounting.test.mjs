@@ -37,6 +37,7 @@ function harness(checkInResult, options = {}) {
   })
   // 记账走 setLastRun/lastRun，落盘在 state.json 的 schedule 表。
   const calls = []
+  const taskCalls = []
   const adapter = {
     id: 'qoder-cn',
     name: 'Qoder CN',
@@ -44,6 +45,13 @@ function harness(checkInResult, options = {}) {
     async checkIn(record) {
       calls.push(record.id)
       return typeof checkInResult === 'function' ? checkInResult(record, calls.length) : checkInResult
+    },
+    async fetchAvailableTasks() {
+      return options.availableTasks ?? []
+    },
+    async executeTask(task, record, ctx) {
+      taskCalls.push(task.id)
+      return options.executeTask ? options.executeTask(task, record, ctx) : { taskId: task.id, ok: true, credits: 0, at: Date.now() }
     },
   }
   const engine = new TaskEngine({
@@ -56,10 +64,55 @@ function harness(checkInResult, options = {}) {
     checkInConfigOf: () => ({ enabled: true, cron: 'every:86400', startupDelaySec: 0 }),
     now: () => options.now ?? Date.parse('2026-10-19T09:00:00+08:00'),
   })
-  return { engine, account, accounts, accountId: account.id, calls, dir }
+  return { engine, account, accounts, accountId: account.id, calls, taskCalls, dir }
 }
 
 const cleanup = (dir) => rmSync(dir, { recursive: true, force: true })
+
+test('活动任务：同账号并发轮次只发送一次领奖请求', async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const h = harness(null, {
+    capabilities: { checkIn: false, quota: false, models: false, tasks: true, chat: false, reasoning: false, source: 'static' },
+    availableTasks: [{ id: 'claim:daily_prompt', title: '完成对话', kind: 'activity' }],
+    executeTask: async (task) => {
+      await gate
+      return { taskId: task.id, ok: true, credits: 24, at: Date.now() }
+    },
+  })
+  try {
+    const first = h.engine.runForAccount(h.account, undefined, true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const second = h.engine.runForAccount(h.account, undefined, true)
+    release()
+    const results = await Promise.all([first, second])
+    assert.equal(h.taskCalls.length, 1, '并发轮次只允许一次任务领取请求')
+    assert.equal(results[0].succeeded, 1)
+    assert.match(results[1].message, /执行中|合并跳过/)
+  } finally {
+    cleanup(h.dir)
+  }
+})
+test('签到：并发手动与定时调用共用同一次上游请求', async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const h = harness(async () => {
+    await gate
+    return { ok: true, supported: true, credits: 100, message: '签到成功', at: Date.now() }
+  })
+  try {
+    const manual = h.engine.checkIn(h.account, { force: true })
+    const scheduled = h.engine.checkIn(h.account)
+    release()
+    const [first, second] = await Promise.all([manual, scheduled])
+    assert.equal(h.calls.length, 1, '同一个账号的并发签到只能发出一次上游请求')
+    assert.equal(first.recorded, true)
+    assert.equal(second.recorded, true)
+  } finally {
+    cleanup(h.dir)
+  }
+})
+
 
 test('签到：coversToday 缺省按 true 记账（普通每日签到平台不受影响）', async () => {
   const h = harness({ ok: true, supported: true, credits: 100, message: '签到成功', at: Date.now() })
