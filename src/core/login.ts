@@ -30,6 +30,15 @@ export interface LoginStartResult {
   message?: string
   /** 让用户在浏览器打开的地址（`local` 形态可为空串）。 */
   authUrl: string
+  /**
+   * 授权链接是否**一次有效**。
+   *
+   * 千问办公的 device flow 入口就是这种：同一个 nonce 的链接被打开第二次时，
+   * 上游会直接回 `DEVICE_FLOW_REPLAYED`（页面只剩一行 JSON）。
+   * 置 true 后，界面在用户打开过一次后不再重开旧链接，而是重新申请一条；
+   * 缺省 false（普通授权页可以重复打开）。
+   */
+  singleUse?: boolean
   /** 给用户看的设备码（没有就是 undefined）。 */
   userCode?: string
   /** 有效期（秒）。 */
