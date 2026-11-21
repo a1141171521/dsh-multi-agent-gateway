@@ -808,34 +808,6 @@ test('登录弹框：只有设备码形态才画设备码，外链登录不画�
   assert.ok(link.includes('data-act="login-copy"'), '授权链接的复制按钮仍然要有')
 })
 
-test('登录弹框：一次性授权链接打开过后只能重新生成，不能重开', () => {
-  const agent = { agentId: 'qianwen', name: '千问办公' }
-  const base = {
-    status: 'waiting', message: null, loginId: 'x', userCode: null, verificationUrl: null,
-    authUrl: 'https://gateway.qwenwork.cn/users/sign-in?state=1', intervalSec: 5, expiresInSec: 300,
-    expiresAt: Date.now() + 290_000, singleUse: true,
-  }
-
-  const fresh = client.LoginModalHTML({ login: { ...base } }, agent)
-  assert.ok(fresh.includes('只能打开一次'), '未打开时要明确提示链接一次有效')
-  assert.ok(fresh.includes('data-act="login-open"'), '未打开时主按钮仍然是打开')
-  assert.ok(fresh.includes('data-act="login-regen"'), '未打开时也要能换一条链接（例如发给手机）')
-
-  const opened = client.LoginModalHTML({ login: { ...base, opened: true } }, agent)
-  assert.ok(opened.includes('data-act="login-regen"'), '打开过之后主按钮必须变成重新生成')
-  assert.ok(opened.includes('重新生成登录链接'), '按钮文案要说清楚是重新生成')
-  assert.ok(!opened.includes('data-act="login-open"'), '打开过之后绝不能再用同一个 login-open 重开旧链接')
-  assert.ok(/data-act="login-copy"[^>]*disabled/.test(opened), '旧链接已失效，复制按钮要禁用')
-  assert.ok(opened.includes('DEVICE_FLOW_REPLAYED') === false, '提示语不要直接吓用户，讲人话即可')
-
-  const reusable = client.LoginModalHTML(
-    { login: { ...base, singleUse: false, opened: true } },
-    agent,
-  )
-  assert.ok(reusable.includes('data-act="login-open"'), '普通可重开的授权页保持原行为')
-  assert.ok(reusable.includes('重新打开浏览器'), '普通授权页仍显示重新打开')
-})
-
 test('逐模型上下文长度：写成 `id=长度` 串，清空即删除', () => {
   const ctx = fakeBrowserContext()
   client.apply(ctx)

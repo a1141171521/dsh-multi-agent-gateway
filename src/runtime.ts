@@ -347,7 +347,6 @@ export class GatewayRuntime {
       return {
         loginId,
         ...(start.mode === 'local' ? { mode: 'local' as const, message: start.message ?? '' } : {}),
-        ...(start.singleUse === true ? { singleUse: true } : {}),
         authUrl: start.authUrl,
         ...(start.userCode === undefined ? {} : { userCode: start.userCode }),
         expiresInSec: start.expiresInSec,

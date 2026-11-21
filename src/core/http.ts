@@ -164,7 +164,6 @@ export function createHttp(log: Logger, defaultTimeoutMs = 60000): HttpFn {
       body,
       text,
     }
-    if (response.url !== '') result.url = response.url
     if (requestId !== undefined) result.requestId = requestId
     if (retryAfterMs !== undefined) result.retryAfterMs = retryAfterMs
     if (!response.ok) result.message = flattenBody(body ?? text, 400) || `HTTP ${response.status}`

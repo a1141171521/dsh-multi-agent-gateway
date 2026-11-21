@@ -291,14 +291,8 @@ WorkBuddy
 **方式一：网页登录（推荐，和客户端同一套）**
 
 1. 千问办公 标签页 → 点「登录」；
-2. 插件会先把一次性的 `gateway.qwenwork.cn/device/selectAccounts` 入口换成
-   `https://qwenwork.cn/biz/signin?login_challenge=...` 登录页再交给你 —— 这个页面
-   可以刷新，也可以复制到手机浏览器打开（手机上完成登录同样有效）；
+2. 弹框里会给出 `https://gateway.qwenwork.cn/users/sign-in?...` 授权链接，浏览器里完成登录；
 3. 插件每 5 秒问一次 `/api/v1/deviceToken/poll`，成功后自动添加账号。
-
-> 如果页面只剩一行 `{"errorCode":"DEVICE_FLOW_REPLAYED"}`，说明同一条**一次性**
-> 链接被打开了第二次（刷新、点返回、或先在本机打开又复制到手机）。点弹框里的
-> 「重新生成登录链接」换一条即可；不要重复打开同一条旧链接。
 
 **方式二：本机登录态导入（不用打开浏览器）**
 

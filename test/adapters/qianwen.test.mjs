@@ -220,55 +220,9 @@ test('千问办公：登录走浏览器设备流 —— 生成与客户端一致
   assert.equal(callback.searchParams.get('redirect_uri'), 'qwenwork-cn://')
   assert.equal(callback.searchParams.get('challenge_method'), 'S256')
   assert.equal((callback.searchParams.get('challenge') ?? '').length, 43)
-  // 预检拿不到最终地址时必须退回原链接，并标记一次有效（界面据此禁止重开）
-  assert.equal(start.singleUse, true, '预检失败要退回单次链接并标记 singleUse')
   const state = start.state
   assert.equal(state.kind, 'device')
   assert.equal(typeof state.nonce, 'string')
-})
-
-test('千问办公：登录预检把一次性入口换成可重复打开的 sign-in 页', async () => {
-  const adapter = new QianwenAdapter()
-  const calls = []
-  const start = await adapter.beginLogin(
-    makeCtx(async (url) => {
-      calls.push(String(url))
-      return {
-        ok: true,
-        status: 200,
-        kind: 'none',
-        headers: new Headers(),
-        body: undefined,
-        text: '',
-        url: 'https://qwenwork.cn/biz/signin?login_challenge=stable-challenge',
-      }
-    }),
-  )
-  assert.equal(calls.length, 1, 'beginLogin 应只预检一次')
-  assert.ok(calls[0].includes('/users/sign-in'), '预检必须打原始登录入口')
-  assert.equal(start.authUrl, 'https://qwenwork.cn/biz/signin?login_challenge=stable-challenge')
-  assert.equal(start.singleUse, undefined, '可重复打开的登录页不需要 singleUse')
-  // nonce/verifier 仍留在宿主，轮询链路不受预检影响
-  assert.equal(start.state.kind, 'device')
-  assert.equal(typeof start.state.nonce, 'string')
-  assert.equal(typeof start.state.verifier, 'string')
-})
-
-test('千问办公：预检跳到非 qwenwork.cn 页面时不采用（防开放重定向）', async () => {
-  const adapter = new QianwenAdapter()
-  const start = await adapter.beginLogin(
-    makeCtx(async () => ({
-      ok: true,
-      status: 200,
-      kind: 'none',
-      headers: new Headers(),
-      body: undefined,
-      text: '',
-      url: 'https://evil.example/biz/signin?login_challenge=x',
-    })),
-  )
-  assert.ok(start.authUrl.startsWith('https://gateway.qwenwork.cn/users/sign-in?'))
-  assert.equal(start.singleUse, true)
 })
 
 test('千问办公：登录会话状态丢了要明确报错（不能当成成功）', async () => {

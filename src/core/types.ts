@@ -548,14 +548,6 @@ export interface HttpResult {
   body: unknown
   /** 原始文本（解析失败时保留）。 */
   text: string
-  /**
-   * 跟随重定向后的最终 URL（`fetch` 的 `response.url`）。
-   *
-   * 有些登录流程的入口是**一次性**的（例如千问办公的 `/device/selectAccounts`），
-   * 打开一次就会消耗掉；适配器可以先在宿主里走一遍 302，把最终那个可重复打开的
-   * 登录页地址交给浏览器。没有跟随过重定向或运行时没给就是 undefined。
-   */
-  url?: string
   requestId?: string
   retryAfterMs?: number
   message?: string
