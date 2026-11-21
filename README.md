@@ -185,6 +185,7 @@ dsh plugin --profile desktop add D:\AI\DeepseekPlugin\dsh-multi-agent-gateway
 | [`docs/ERROR-HANDLING.md`](docs/ERROR-HANDLING.md) | 账号降级、重试规则、任务失败与熔断 |
 | [`docs/KNOWN-ISSUES.md`](docs/KNOWN-ISSUES.md) | **已知问题 / 待修清单**（含验证步骤与排查顺序） |
 | [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md) | **发布前自检清单**（每版必过：门禁 / 观测面 / 兜底 / 错误语义 / 真机负载） |
+| [`docs/PACKAGING.md`](docs/PACKAGING.md) | **打包规则**（tgz / 三份随包文档 / 根目录平铺 zip / 打包后 6 项自检） |
 | [`docs/NEXT-PHASE.md`](docs/NEXT-PHASE.md) | 后续计划与暂缓项（含网关功能的前置条件） |
 
 ## 架构（分层模块化）
