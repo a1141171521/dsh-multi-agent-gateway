@@ -283,3 +283,56 @@ WorkBuddy
 | 任务流水里同一个任务反复失败 | 达到阈值后该账号的自动任务会自动暂停，并写一条告警日志 |
 | 模型下拉里分组在，但模型列表空 | 上游模型目录不可达 → 点「列出模型」看真实报错 |
 | 保存配置总失败 | 界面会列出「改过哪些路径」。只有声明了 `volatile` 的字段可写 |
+
+## 11. 千问办公（零配置 + 欢迎礼）
+
+有两种登录方式，任选一种：
+
+**方式一：网页登录（推荐，和客户端同一套）**
+
+1. 千问办公 标签页 → 点「登录」；
+2. 弹框里会给出 `https://gateway.qwenwork.cn/users/sign-in?...` 授权链接，浏览器里完成登录；
+3. 插件每 5 秒问一次 `/api/v1/deviceToken/poll`，成功后自动添加账号。
+
+**方式二：本机登录态导入（不用打开浏览器）**
+
+1. 客户端登录着 → 「新增账号」→ **只填标签**，凭证留空 → 点「添加」；
+2. 插件会去读 `%APPDATA%\QwenWorkCN\auth-v2.dat`（Chromium `v10` 封装，
+   用 `Local State` 里的 DPAPI 钥匙解），解开后拿 JWT 去换 2 小时的模型 key；
+3. 点「测活」应返回「已连接（模型服务 api9.qwenwork.cn，key 有效期至 …）」；
+4. 对话直接用，**13 个模型与客户端目录一一对应**（倍率就是目录里的 `price_factor`）：
+
+   | 模型 id | 显示名 | 倍率 | 视觉 |
+   |---|---|---|---|
+   | `flash` | 标准 | ×0.1 | ✓ |
+   | `pro` | 高级 | ×1 | |
+   | `qwen4-max` | Qwen4-Max | ×1.6 | ✓ |
+   | `qwen3.8-max-preview` | Qwen3.8-Max | ×1.8 | ✓ |
+   | `qwen3.8-flash` | Qwen3.8-Flash | ×0.1 | ✓ |
+   | `ling-3.1-flash` | Ling-3.1-Flash | ×0.1 | |
+   | `deepseek-flash` | DeepSeek-V4.1-Flash | ×0.1 | ✓ |
+   | `deepseek-v4-pro` | Deepseek-V4-Pro | ×0.2 | |
+   | `glm-5.3` | GLM-5.3 | ×1.2 | |
+   | `glm-5.3-flash` | GLM-5.3-Flash | ×0.2 | |
+   | `kimi-k3.1-pro` | Kimi-K3.1-Pro | ×2.4 | ✓ |
+   | `minimax-m3.1-flash` | MiniMax-M3.1-Flash | ×0.2 | ✓ |
+   | `step-5-preview` | Step-5-Preview | ×0.7 | ✓ |
+
+   思考档位可调：`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`（真机 7 档全 200，档位越高思维链越长）。
+
+**换机器 / 没装客户端**：手动粘贴 token —— 打开 `auth-v2.dat` 需要解密，所以更简单
+的办法是在装了客户端的那台机器上跑；或者把 token（JWT，7 天有效）复制过来填进
+「token」框。token 过期后重新在客户端登录一次即可。
+
+### 欢迎礼怎么领
+
+千问办公的活动任务是「首个任务 → 欢迎礼」：
+
+1. **首个任务必须在客户端里做**（服务端按客户端的会话/任务记录判定，
+   插件不能替你点，所以任务列表里会显示「完成首个任务」并如实说明）；
+2. 做完回到插件 → 活动任务卡片应变成「领取欢迎礼」；
+3. 点执行 → 调 `POST https://qwenwork.cn/api/marketing/benefits/claim`，
+   成功后按服务端返回的 `claim_status` 记账（`succeeded` 才算领到）。
+
+额度页读的是**真实积分余额**：`GET https://qwenwork.cn/user/v2/quota` → `data.remaining`（单位积分）。
+套餐上限（10 万次/月、5GB/月、5 个页面）在「额度详情」里作为附带信息显示。

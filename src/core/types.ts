@@ -764,6 +764,8 @@ export interface ResolvedAgentConfig {
      *   - `never`  —— 一直不用
      */
     freeTierMode?: 'auto' | 'always' | 'never'
+    /** 【千问办公】欢迎礼活动的 campaign id（换活动期用）。 */
+    campaignId?: string
     /** 任务/签到接口的路径模板（可空 → 探测）。 */
     checkInPath?: string
     quotaPath?: string

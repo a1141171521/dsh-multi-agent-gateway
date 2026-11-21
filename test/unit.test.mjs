@@ -1528,7 +1528,7 @@ test('端到端：把适配器的 chunk 喂进宿主装配逻辑，流式正文�
 
 // ───────────────────────── 适配器 ─────────────────────────
 
-test('注册表：内置清单包含四个平台（Trae / Qoder 已下架），且接口完整', () => {
+test('注册表：内置清单包含五个平台（Trae / Qoder 已下架，千问办公已接入），且接口完整', () => {
   const adapters = builtinAdapters()
   const registry = new AdapterRegistry()
   registry.registerAll(adapters)
@@ -1537,6 +1537,7 @@ test('注册表：内置清单包含四个平台（Trae / Qoder 已下架），�
     'workbuddy',
     'workbuddy-intl',
     'raccoon',
+    'qianwen',
   ])
   for (const adapter of adapters) {
     const check = validateAdapter(adapter)
@@ -1578,7 +1579,7 @@ test('Trae / Qoder 已下架：不在注册表，RETIRED_AGENTS 登记，配置�
 
   // 其余平台不受影响（商汤小浣熊 2026-10-27 加入，默认可见）
   const active = (config, id) => config.agents[id].enabled === true && config.agents[id].visible === true
-  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
+  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen']) {
     assert.equal(active(resolved, id), true, `${id} 不该被连累`)
   }
 })
@@ -2828,7 +2829,7 @@ test('buddyHeaders：五个身份头 + Bearer 一个都不能少', () => {
   assert.equal(cn['x-product'], 'CodeBuddy')
 })
 
-test('内置适配器：四个平台全部已真实现（Trae / Qoder 已下架，不再有骨架）', async () => {
+test('内置适配器：五个平台全部已真实现（Trae / Qoder 已下架，不再有骨架）', async () => {
   const { builtinAdapters } = await import('../lib/adapters/index.js')
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
@@ -2839,7 +2840,7 @@ test('内置适配器：四个平台全部已真实现（Trae / Qoder 已下架�
   }
   assert.deepEqual(
     adapters.map((item) => item.id),
-    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon'],
+    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen'],
   )
   // 骨架工厂仍然存在（新增平台时的起点），只是当前没有平台停在骨架状态。
   assert.deepEqual([...SKELETON_IDS], ['workbuddy', 'workbuddy-intl'])

@@ -19,7 +19,16 @@ import type { AccountCredentials } from './types.js'
 
 /** 发起登录的产物。 */
 export interface LoginStartResult {
-  /** 让用户在浏览器打开的地址。 */
+  /**
+   * 登录形态：
+   *   - `browser`（默认）= 浏览器授权链接 / 设备码；
+   *   - `local` = 平台没有网页授权，登录态在本机客户端里（如千问办公），
+   *     界面不画授权链接，只提示「去客户端登录」并轮询 `pollLogin` 读文件。
+   */
+  mode?: 'browser' | 'local'
+  /** 界面引导语（`local` 形态用它说明为什么要去客户端）。 */
+  message?: string
+  /** 让用户在浏览器打开的地址（`local` 形态可为空串）。 */
   authUrl: string
   /** 给用户看的设备码（没有就是 undefined）。 */
   userCode?: string

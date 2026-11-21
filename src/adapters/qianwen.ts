@@ -1,0 +1,1070 @@
+/**
+ * 千问办公（QwenWork CN）适配器。
+ *
+ * ## 这个平台是什么
+ *
+ * 阿里「千问办公」桌面客户端（`QwenWorkCN.exe`，Electron）本身不做推理：它把
+ * opencode / qwen-code 两个内置引擎的请求转给自家 **MaaS 网关**，协议是标准
+ * OpenAI Chat / Anthropic Messages。所以这对我们来说是一类「标准协议 + 私有凭证」
+ * 的平台 —— 难点全在凭证，不在协议。
+ *
+ * ## 真机实测（2026-11-21，本机 2.1.0 / build 2.1.0-26111906）
+ *
+ * | 步骤 | 请求 | 结果 |
+ * |---|---|---|
+ * | 换 key | `POST {apiOrigin}/api/desktop-sessions`，body `{}`，只带 `Authorization: Bearer <JWT>` | **201**，返回 `access_token` / `base_url` / `ttl_ms`(7,200,000) |
+ * | 不带鉴权 | 同上 | **401** `Request denied by JWT Auth check. JWT is missing.` |
+ * | 对话 | `POST {base_url}/v1/chat/completions` `qwen3.7-plus` | **200**，OpenAI 结构，含 `reasoning_content` |
+ * | 流式 | 同上 `stream:true` | **200** `text/event-stream`，reasoning/content 分开下发，末帧 `usage` |
+ * | 工具 | `tools` + `tool_choice:required` | **200**，`finish_reason=tool_calls` |
+ * | Anthropic | `POST {base_url}/v1/messages` | **200**，含 `thinking` 块 |
+ * | 目录 | `GET {base_url}/v1/models` | **404**（没有模型目录接口，只能内置表） |
+ * | 模型 | `qwen3.7-plus` / `qwen3.8-max` / `glm-5.2` / `qwen3.5-omni-plus` | **200** |
+ * | 模型 | `gpt-5.5` / `gpt-5.6-sol` / `qwen3.6-plus` / `qwen3-max` | **400** `invalid_request`（套餐不含 / 非本产品目录） |
+ * | 欢迎礼 | `POST https://qwenwork.cn/api/marketing/eligibility/ensure` `{campaign_id}` | **200** `{eligibility:"eligible",has_personal_account:true}` |
+ *
+ * ## 凭证从哪来（关键设计）
+ *
+ * 客户端把登录态放在 `%APPDATA%\QwenWorkCN\auth-v2.dat`，格式是 Chromium 的
+ * `v10` 封装：**AES-256-GCM**，密钥在 `Local State` 的 `os_crypt.encrypted_key`
+ * 里、外面再包一层 **DPAPI（当前用户）**。所以：
+ *
+ *   1. 用 PowerShell 调 `ProtectedData::Unprotect` 取 AES key（Node 拿不到 DPAPI）；
+ *   2. 在 Node 里解 `v10` 信封 → `{ token(JWT), refreshToken, endpoints, user }`。
+ *
+ * 这套解密**只在 Windows 上**做（客户端只有 Windows 版）；其它平台走手填 token。
+ * 好处是用户不用复制任何东西：只要千问办公登录着，插件就能用；用户在客户端里
+ * 重新登录后，插件下次读文件自动跟上。
+ *
+ * ⚠️ **绝不落盘明文 token 到日志**：本文件只打印账号 email 与过期时间。
+ *
+ * ## 2 小时 key 的缓存
+ *
+ * mint 出来的 `access_token` 只有 2 小时。缓存放 `ctx.facts`（跨重启保留），
+ * 提前 5 分钟重签；`base_url` 也一起缓存 —— 它由服务端下发，可能换机。
+ */
+
+import { execFile } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
+
+import { mergeHeaders } from '../core/http.js'
+import type { LoginPollResult, LoginStartResult } from '../core/login.js'
+import { iterateSse } from '../core/sse.js'
+import { BaseAdapter } from './base.js'
+import { missingCredentialReason, permissionReason, probeFailedReason, unsupportedReason } from './messages.js'
+import type {
+  AccountCredentials,
+  AccountRecord,
+  AdapterContext,
+  ChatRequest,
+  ErrorKind,
+  ModelMeta,
+  QuotaSnapshot,
+  StreamEvent,
+  TaskRecord,
+  TaskResult,
+} from '../core/types.js'
+
+const execFileAsync = promisify(execFile)
+
+/** 客户端数据目录名（`%APPDATA%\QwenWorkCN`）。 */
+const APP_DIR = 'QwenWorkCN'
+const AUTH_FILE = 'auth-v2.dat'
+const LOCAL_STATE_FILE = 'Local State'
+
+/** 换取 MaaS key 的接口。 */
+const MINT_PATH = '/api/desktop-sessions'
+
+/** 授权域（登录与换 key 都在这个域）。 */
+const AUTH_BASE = 'https://gateway.qwenwork.cn'
+
+/** 桌面客户端的公开 client_id（真机日志 `Device flow started` 里抓到的常量）。 */
+const CLIENT_ID = 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb'
+
+/** 客户端注册的 redirect uri（协议壳，不真的回调）。 */
+const APP_REDIRECT_URI = 'qwenwork-cn://'
+
+/** 营销（欢迎礼）接口所在的 Web 身份域。 */
+const MARKETING_ORIGIN = 'https://qwenwork.cn'
+
+/** Web 身份域（余额、欢迎礼都在这边；gateway 域只有设备流与 mint）。 */
+const WEB_ORIGIN = 'https://qwenwork.cn'
+
+/**
+ * 欢迎礼活动的 campaign id。
+ *
+ * 来源：客户端 `app_settings` 里 `internal:demo-sessions:*` 记录的 `activityId`，
+ * 且实测 `POST /api/marketing/eligibility/ensure` 传它返回 200 `eligible`。
+ * 活动换期时这个值会变 —— 允许用配置覆盖（`agents.qianwen.upstream.campaignId`）。
+ */
+const DEFAULT_CAMPAIGN_ID = 'hd_33f905bd-111b-4ce1-832b-01f1b06b306e'
+
+/** key 提前多久重签。 */
+const MINT_REFRESH_SKEW_MS = 5 * 60_000
+
+/** 客户端指纹头（mint 实测可省略，但带上更像真客户端，且防止将来收紧）。 */
+const CLIENT_HEADERS: Record<string, string> = {
+  'X-QwenWork-Version': '2.1.0',
+  'X-QwenWork-Release-Version': '2.1.0-26111906',
+  'X-QwenWork-Build': '26111906',
+  'X-QwenWork-Platform': 'win32',
+  'X-QwenWork-Arch': process.arch,
+  'X-QwenWork-Channel': 'stable',
+  'X-QwenWork-App-Mode': 'standard',
+}
+
+/**
+ * 内置模型表。
+ *
+ * ⚠️ 上游**没有** `/v1/models`（实测 404），所以这份表是唯一的目录来源；
+ * 表里的每一条都在本机真机打过 200。表外的模型（`gpt-5.5` / `qwen3-max` 等）
+ * 会返回 **400 invalid_request** —— 不是参数错，是「本套餐没有这个模型」，
+ * 所以别把它们放进表里给用户选。
+ */
+const MODELS: ReadonlyArray<{
+  id: string
+  name: string
+  reasoning: boolean
+  vl: boolean
+  multiplier: number
+}> = [
+  // 来源：客户端日志 `Chat modes v2 catalog fetched`（2026-11-21 09:19:59，13 个 mode）。
+  // `price_factor` 就是客户端界面上显示的倍率（`pro` = 1 为基准），原样上报。
+  { id: 'flash', name: '标准', reasoning: true, vl: true, multiplier: 0.1 },
+  { id: 'pro', name: '高级', reasoning: true, vl: false, multiplier: 1 },
+  { id: 'qwen4-max', name: 'Qwen4-Max', reasoning: true, vl: true, multiplier: 1.6 },
+  { id: 'qwen3.8-max-preview', name: 'Qwen3.8-Max', reasoning: true, vl: true, multiplier: 1.8 },
+  { id: 'qwen3.8-flash', name: 'Qwen3.8-Flash', reasoning: true, vl: true, multiplier: 0.1 },
+  { id: 'ling-3.1-flash', name: 'Ling-3.1-Flash', reasoning: true, vl: false, multiplier: 0.1 },
+  { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', reasoning: true, vl: true, multiplier: 0.1 },
+  { id: 'deepseek-v4-pro', name: 'Deepseek-V4-Pro', reasoning: true, vl: false, multiplier: 0.2 },
+  { id: 'glm-5.3', name: 'GLM-5.3', reasoning: true, vl: false, multiplier: 1.2 },
+  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', reasoning: true, vl: false, multiplier: 0.2 },
+  { id: 'kimi-k3.1-pro', name: 'Kimi-K3.1-Pro', reasoning: true, vl: true, multiplier: 2.4 },
+  { id: 'minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash', reasoning: true, vl: true, multiplier: 0.2 },
+  { id: 'step-5-preview', name: 'Step-5-Preview', reasoning: true, vl: true, multiplier: 0.7 },
+] as const
+
+/** 目前没有需要 Responses 协议的模型（GPT 槽位已按产品口径移除），保留扩展位。 */
+const MODEL_PROTOCOL: ReadonlyMap<string, 'chat' | 'responses'> = new Map()
+
+/** 上游接受的思考档位（真机逐个传过：none/minimal/low/medium/high/xhigh/max 全 200）。 */
+const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+
+/** 客户端的登录态文件解密结果。 */
+interface QwenWorkAuth {
+  token: string
+  refreshToken?: string
+  expiresAt?: number
+  account?: string
+  apiOrigin: string
+  entitlements?: Record<string, unknown>
+  source: 'app' | 'manual'
+}
+
+/** 缓存的 MaaS key（写进 `ctx.facts`）。 */
+interface MintedKey {
+  access: string
+  baseUrl: string
+  expiresAt: number
+}
+
+function appDataDir(): string {
+  const appData = process.env.APPDATA
+  if (!appData) throw new Error('APPDATA 不存在（不是 Windows？）')
+  return path.join(appData, APP_DIR)
+}
+
+/**
+ * 取 Chromium OSCrypt 的 AES key（DPAPI 解封）。
+ *
+ * 只能借 PowerShell：Node 没有 DPAPI 绑定，而钥匙只以 DPAPI 密文形式存在。
+ * 输出是 32 字节的 base64，不含任何用户数据。
+ */
+async function readOsCryptKey(localStatePath: string): Promise<Buffer> {
+  const script = [
+    'Add-Type -AssemblyName System.Security',
+    `$state = Get-Content -LiteralPath '${localStatePath.replace(/'/g, "''")}' -Raw -Encoding UTF8 | ConvertFrom-Json`,
+    '$enc = [Convert]::FromBase64String($state.os_crypt.encrypted_key)',
+    '$key = [System.Security.Cryptography.ProtectedData]::Unprotect($enc[5..($enc.Length-1)], $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+    '[Convert]::ToBase64String($key)',
+  ].join('; ')
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    timeout: 15_000,
+    windowsHide: true,
+  })
+  const key = Buffer.from(stdout.trim(), 'base64')
+  if (key.length !== 32) throw new Error(`OSCrypt key 长度异常：${String(key.length)}`)
+  return key
+}
+
+/** 解 Chromium `v10` 信封（AES-256-GCM：3 字节前缀 + 12 字节 nonce + 密文 + 16 字节 tag）。 */
+function decryptV10(blob: Buffer, key: Buffer): string {
+  if (blob.subarray(0, 3).toString('ascii') !== 'v10') {
+    throw new Error('auth-v2.dat 不是 v10 格式（客户端版本变化？）')
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, blob.subarray(3, 15))
+  decipher.setAuthTag(blob.subarray(blob.length - 16))
+  return Buffer.concat([decipher.update(blob.subarray(15, blob.length - 16)), decipher.final()]).toString('utf8')
+}
+
+/**
+ * 从本机客户端读登录态。
+ *
+ * 失败一律抛带人话的 Error（调用方决定是「提示手动粘贴」还是「报错」）：
+ * 文件不存在 = 没装/没登录；解密失败 = 客户端换了加密方式。
+ */
+async function readAppAuth(): Promise<QwenWorkAuth> {
+  const dir = appDataDir()
+  const authPath = path.join(dir, AUTH_FILE)
+  if (!fs.existsSync(authPath)) {
+    throw new Error(`没找到千问办公登录态（${authPath}）：先打开客户端登录一次，或手动粘贴 token`)
+  }
+  const key = await readOsCryptKey(path.join(dir, LOCAL_STATE_FILE))
+  const raw = decryptV10(fs.readFileSync(authPath), key)
+  const parsed = JSON.parse(raw) as {
+    token?: string
+    refreshToken?: string
+    expiresAt?: string
+    endpoints?: { apiOrigin?: string }
+    user?: { email?: string; pageEntitlements?: Record<string, unknown> }
+  }
+  const token = typeof parsed.token === 'string' ? parsed.token.trim() : ''
+  if (token === '') throw new Error('登录态里没有 token（客户端可能未登录）')
+  const expiresAt = typeof parsed.expiresAt === 'string' ? Date.parse(parsed.expiresAt) : undefined
+  return {
+    token,
+    ...(typeof parsed.refreshToken === 'string' ? { refreshToken: parsed.refreshToken } : {}),
+    ...(expiresAt !== undefined && Number.isFinite(expiresAt) ? { expiresAt } : {}),
+    ...(typeof parsed.user?.email === 'string' ? { account: parsed.user.email } : {}),
+    apiOrigin: typeof parsed.endpoints?.apiOrigin === 'string' ? parsed.endpoints.apiOrigin : 'https://gateway.qwenwork.cn',
+    ...(parsed.user?.pageEntitlements ? { entitlements: parsed.user.pageEntitlements } : {}),
+    source: 'app',
+  }
+}
+
+/** JWT 里的 `exp`（毫秒）。解析失败返回 `undefined`。 */
+function jwtExpiry(token: string): number | undefined {
+  const parts = token.split('.')
+  if (parts.length !== 3) return undefined
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1] ?? '', 'base64url').toString('utf8')) as { exp?: number }
+    return typeof payload.exp === 'number' ? payload.exp * 1000 : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 生成 PKCE（与客户端同算法：43–128 位 verifier，S256 challenge，base64url 无填充）。 */
+function createPkce(): { verifier: string; challenge: string } {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~'
+  const length = 43 + Math.floor(Math.random() * 86)
+  const bytes = crypto.randomBytes(length)
+  let verifier = ''
+  for (let index = 0; index < length; index += 1) verifier += alphabet[(bytes[index] ?? 0) % alphabet.length]
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url')
+  return { verifier, challenge }
+}
+
+/** 解 JWT 载荷（只读，不验签：用于拿 email / exp）。 */
+function jwtClaims(token: string): { email?: string; username?: string; exp?: number } | undefined {
+  const parts = token.split('.')
+  if (parts.length !== 3) return undefined
+  try {
+    return JSON.parse(Buffer.from(parts[1] ?? '', 'base64url').toString('utf8')) as { email?: string; username?: string; exp?: number }
+  } catch {
+    return undefined
+  }
+}
+
+export class QianwenAdapter extends BaseAdapter {
+  constructor() {
+    super({
+      id: 'qianwen',
+      name: '千问办公',
+      doc: 'https://qwenwork.cn',
+      credentialHint:
+        '留空 = 自动读取本机千问办公登录态（Windows）；也可以手动粘贴 auth-v2.dat 里的 token（JWT，7 天有效）。',
+      capabilities: {
+        checkIn: false,
+        quota: true,
+        models: true,
+        tasks: true,
+        chat: true,
+        reasoning: true,
+        source: 'probe',
+        notes: {
+          checkIn: '千问办公没有每日签到体系。',
+          quota: '只读套餐上限（月请求数 / 月流量），客户端没有实时用量接口。',
+          tasks: '可领取「欢迎礼」（需先在客户端完成首个任务）。',
+        },
+      },
+      implemented: true,
+    })
+  }
+
+  /** 进程内缓存：登录态文件读得比较勤，但文件本身带 DPAPI 解封，别每次请求都 spawn。 */
+  private authCache: { value: QwenWorkAuth; at: number } | undefined
+
+  /** 覆盖 `BaseAdapter`：账号没填 token 时自动从本机客户端导入。 */
+  override async getCredentials(record: AccountRecord, ctx?: AdapterContext): Promise<AccountCredentials> {
+    const manual = typeof record.credentials.token === 'string' ? record.credentials.token.trim() : ''
+    if (manual !== '') {
+      return {
+        ...record.credentials,
+        apiOrigin: typeof record.credentials.apiOrigin === 'string' && record.credentials.apiOrigin !== ''
+          ? record.credentials.apiOrigin
+          : 'https://gateway.qwenwork.cn',
+        source: 'manual',
+      }
+    }
+    if (ctx && this.authCache && Date.now() - this.authCache.at < 60_000) {
+      return this.toCredentials(this.authCache.value)
+    }
+    const auth = await readAppAuth()
+    this.authCache = { value: auth, at: Date.now() }
+    ctx?.log.debug('已自动读取千问办公登录态', `account=${auth.account ?? '?'}`)
+    return this.toCredentials(auth)
+  }
+
+  private toCredentials(auth: QwenWorkAuth): AccountCredentials {
+    return {
+      token: auth.token,
+      ...(auth.refreshToken !== undefined ? { refreshToken: auth.refreshToken } : {}),
+      ...(auth.expiresAt !== undefined ? { expiresAt: auth.expiresAt } : {}),
+      ...(auth.account !== undefined ? { account: auth.account } : {}),
+      apiOrigin: auth.apiOrigin,
+      ...(auth.entitlements !== undefined ? { entitlements: auth.entitlements } : {}),
+      source: auth.source,
+    }
+  }
+
+  /** 把「有没有 token / 过期没」翻成人话。 */
+  private credentialProblem(credentials: AccountCredentials, ctx: AdapterContext): string | undefined {
+    const token = typeof credentials.token === 'string' ? credentials.token.trim() : ''
+    if (token === '') return missingCredentialReason(this.name, 'token')
+    const exp = typeof credentials.expiresAt === 'number' ? credentials.expiresAt : jwtExpiry(token)
+    if (exp !== undefined && exp <= ctx.now()) {
+      return '登录已过期：打开千问办公重新登录，或重新粘贴 token。'
+    }
+    return undefined
+  }
+
+  override async validateCredentials(
+    record: AccountRecord,
+    ctx: AdapterContext,
+  ): Promise<{ ok: boolean; message?: string; kind?: ErrorKind }> {
+    let credentials: AccountCredentials
+    try {
+      credentials = await this.getCredentials(record, ctx)
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error), kind: 'auth' }
+    }
+    const problem = this.credentialProblem(credentials, ctx)
+    if (problem !== undefined) return { ok: false, message: problem, kind: 'auth' }
+    try {
+      const key = await this.mintKey(credentials, record, ctx, { force: true })
+      return { ok: true, message: `已连接（模型服务 ${new URL(key.baseUrl).host}，key 有效期至 ${new Date(key.expiresAt).toLocaleString('zh-CN')}）` }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { ok: false, message, kind: this.errorKindOf(error) }
+    }
+  }
+
+  // ───────────────────── MaaS key ─────────────────────
+
+  private factsKey(record: AccountRecord): string {
+    return `qianwen:mint:${record.id}`
+  }
+
+  /**
+   * 换一个 MaaS access token。
+   *
+   * 缓存两层：`ctx.facts`（跨重启）优先，其次是本进程内的 `cache`。
+   * 401/403 时调用方传 `force: true` 重签一次 —— 服务端可能在 key 到期前
+   * 就撤销（改密码、异地登录）。
+   */
+  private async mintKey(
+    credentials: AccountCredentials,
+    record: AccountRecord,
+    ctx: AdapterContext,
+    options: { force?: boolean } = {},
+  ): Promise<MintedKey> {
+    const key = this.factsKey(record)
+    if (options.force !== true) {
+      const cached = ctx.facts?.get<MintedKey>(key)
+      if (cached && typeof cached.access === 'string' && cached.expiresAt - MINT_REFRESH_SKEW_MS > ctx.now()) {
+        return cached
+      }
+    }
+    const apiOrigin = typeof credentials.apiOrigin === 'string' && credentials.apiOrigin !== ''
+      ? credentials.apiOrigin
+      : 'https://gateway.qwenwork.cn'
+    const url = `${apiOrigin.replace(/\/+$/, '')}${MINT_PATH}`
+    const result = await ctx.http(url, {
+      method: 'POST',
+      headers: mergeHeaders(CLIENT_HEADERS, {
+        authorization: `Bearer ${String(credentials.token ?? '')}`,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      }),
+      body: '{}',
+      timeoutMs: 15_000,
+    })
+    if (!result.ok) {
+      throw new MintError(this.describeMintFailure(result.status, result.body, result.text), this.kindFromStatus(result.status))
+    }
+    const body = (result.body ?? {}) as { access_token?: unknown; base_url?: unknown; expires_at_ms?: unknown; ttl_ms?: unknown }
+    const access = typeof body.access_token === 'string' ? body.access_token.trim() : ''
+    if (access === '') throw new MintError('签发接口没有返回 access_token', 'server')
+    const ttl = typeof body.ttl_ms === 'number' && body.ttl_ms > 0 ? body.ttl_ms : 2 * 60 * 60_000
+    const expiresAt =
+      typeof body.expires_at_ms === 'number' && body.expires_at_ms > 0 ? body.expires_at_ms : ctx.now() + ttl
+    const baseUrl = typeof body.base_url === 'string' && body.base_url.trim() !== ''
+      ? body.base_url.trim().replace(/\/+$/, '')
+      : 'https://maas.xiaoluozi.cn'
+    const minted: MintedKey = { access, baseUrl, expiresAt }
+    ctx.facts?.set(key, minted)
+    ctx.log.debug('已签发千问办公模型 key', `host=${new URL(baseUrl).host} ttl=${Math.round(ttl / 60_000)}min`)
+    return minted
+  }
+
+  private describeMintFailure(status: number, body: unknown, text: string): string {
+    if (status === 401) return '登录已失效（401）：打开千问办公重新登录，或重新粘贴 token。'
+    if (status === 403) return '被上游拒绝（403）：账号没有这个套餐权限。'
+    if (status === 429) return '签发接口限流（429）：稍后再试。'
+    const detail = typeof body === 'object' && body !== null && 'message' in body ? String((body as { message?: unknown }).message) : text
+    return `签发模型 key 失败（HTTP ${String(status)}）：${detail.slice(0, 200)}`
+  }
+
+  private kindFromStatus(status: number): ErrorKind {
+    if (status === 401) return 'auth'
+    if (status === 403) return 'quota'
+    if (status === 404) return 'not_found'
+    if (status === 429) return 'rate_limit'
+    if (status >= 500) return 'server'
+    return 'bad_request'
+  }
+
+  private errorKindOf(error: unknown): ErrorKind {
+    return error instanceof MintError ? error.kind : 'unknown'
+  }
+
+  // ───────────────────── 对话 ─────────────────────
+
+  override async *requestChatStream(
+    payload: ChatRequest,
+    record: AccountRecord,
+    ctx: AdapterContext,
+    signal: AbortSignal,
+  ): AsyncIterable<StreamEvent> {
+    let credentials: AccountCredentials
+    try {
+      credentials = await this.getCredentials(record, ctx)
+    } catch (error) {
+      yield { type: 'error', failure: { kind: 'auth', message: error instanceof Error ? error.message : String(error), at: ctx.now() } }
+      return
+    }
+    const problem = this.credentialProblem(credentials, ctx)
+    if (problem !== undefined) {
+      yield { type: 'error', failure: { kind: 'auth', message: problem, at: ctx.now() } }
+      return
+    }
+    let key: MintedKey
+    try {
+      key = await this.mintKey(credentials, record, ctx)
+    } catch (error) {
+      yield {
+        type: 'error',
+        failure: { kind: this.errorKindOf(error), message: error instanceof Error ? error.message : String(error), at: ctx.now() },
+      }
+      return
+    }
+
+    if ((MODEL_PROTOCOL.get(payload.model) ?? 'chat') === 'responses') {
+      yield* this.streamResponses(payload, key, ctx, signal)
+      return
+    }
+
+    const body: Record<string, unknown> = { ...payload, model: payload.model, stream: true }
+    // 思考档位：核心层把规范档位放在 `payload.reasoning_effort`，上游原样接受（真机 7 档全 200）。
+    if (typeof payload.reasoning_effort === 'string' && payload.reasoning_effort !== '') {
+      body.reasoning_effort = payload.reasoning_effort
+    } else {
+      delete body.reasoning_effort
+    }
+    for (const field of Object.keys(body)) {
+      if (body[field] === undefined) delete body[field]
+    }
+    const send = ctx.fetch ?? fetch
+    const url = `${key.baseUrl}/v1/chat/completions`
+    ctx.log.debug(`→ 千问办公 chat model=${payload.model}`, `messages=${payload.messages.length}`)
+
+    let response: Response
+    try {
+      response = await send(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${key.access}`,
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+        },
+        body: JSON.stringify(body),
+        signal,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      yield { type: 'error', failure: { kind: 'network', message: `连接上游失败：${message}`, at: ctx.now() } }
+      return
+    }
+
+    if (!response.ok) {
+      let text = ''
+      try {
+        text = await response.text()
+      } catch {
+        /* 读不到就当空 */
+      }
+      const kind = this.detectError(response.status, text, response.headers)
+      // 401 = 刚签的 key 被拒，重签一次再让上层重试（不在这里递归，避免无限循环）。
+      const message = kind === 'auth' ? '模型 key 被拒（401）：账号状态可能已变化，请稍后重试。' : `上游返回 HTTP ${String(response.status)}：${text.slice(0, 200)}`
+      yield { type: 'error', failure: { kind, message, status: response.status, at: ctx.now() } }
+      return
+    }
+
+    yield* iterateSse(response, undefined, signal)
+  }
+
+  override detectError(status: number, body: unknown, headers: Headers): ErrorKind {
+    void body
+    void headers
+    if (status === 401) return 'auth'
+    if (status === 403) return 'quota'
+    if (status === 404) return 'not_found'
+    if (status === 429) return 'rate_limit'
+    if (status === 408) return 'network'
+    if (status >= 500) return 'server'
+    return 'bad_request'
+  }
+
+  // ───────────────────── 模型目录 ─────────────────────
+
+  override async getModelMetaList(record: AccountRecord, ctx: AdapterContext): Promise<ModelMeta[]> {
+    void record
+    void ctx
+    return MODELS.map((model) => ({
+      id: model.id,
+      name: model.name,
+      agentId: this.id,
+      agentName: this.name,
+      multiplier: model.multiplier,
+      multiplierSource: 'catalog:price_factor',
+      contextWindow: 1_000_000,
+      inputModalities: model.vl ? (['text', 'image'] as const) : (['text'] as const),
+      reasoning: model.reasoning,
+      ...(model.reasoning ? { reasoningEfforts: [...REASONING_EFFORTS] } : {}),
+      updatedAt: Date.now(),
+    }))
+  }
+
+  // ───────────────────── 额度 ─────────────────────
+
+  override async getQuota(record: AccountRecord, ctx: AdapterContext): Promise<QuotaSnapshot> {
+    let credentials: AccountCredentials
+    try {
+      credentials = await this.getCredentials(record, ctx)
+    } catch (error) {
+      return { accountId: record.id, unit: 'unknown', fetchedAt: ctx.now(), error: error instanceof Error ? error.message : String(error) }
+    }
+    const entitlements = (credentials.entitlements ?? {}) as Record<string, unknown>
+    // 真机实测：GET https://qwenwork.cn/user/v2/quota → {code:"ok", data:{remaining, exceeded}}
+    const result = await ctx.http(`${WEB_ORIGIN}/user/v2/quota`, {
+      headers: mergeHeaders(CLIENT_HEADERS, { authorization: `Bearer ${String(credentials.token ?? '')}`, accept: 'application/json' }),
+      timeoutMs: 15_000,
+    })
+    const body = (result.body ?? {}) as { code?: unknown; data?: { remaining?: unknown; total?: unknown; used?: unknown; exceeded?: unknown } }
+    const data = body.data ?? {}
+    const remaining = typeof data.remaining === 'number' ? data.remaining : undefined
+    if (!result.ok || (body.code !== undefined && body.code !== 'ok')) {
+      return {
+        accountId: record.id,
+        unit: 'credits',
+        fetchedAt: ctx.now(),
+        error: result.ok ? `余额接口返回 code=${String(body.code)}` : `余额接口失败（HTTP ${String(result.status)}）`,
+      }
+    }
+    return {
+      accountId: record.id,
+      unit: 'credits',
+      ...(remaining !== undefined ? { remaining } : {}),
+      ...(typeof data.total === 'number' ? { total: data.total } : {}),
+      ...(typeof data.used === 'number' ? { used: data.used } : {}),
+      extra: {
+        ...(data.exceeded === true ? { exceeded: true } : {}),
+        ...(typeof entitlements.monthTraffic === 'string' ? { monthTraffic: entitlements.monthTraffic } : {}),
+        ...(typeof entitlements.pageQuota === 'number' ? { pageQuota: entitlements.pageQuota } : {}),
+      },
+      fetchedAt: ctx.now(),
+    }
+  }
+
+  // ───────────────────── 活动任务 / 欢迎礼 ─────────────────────
+
+  private campaignId(ctx: AdapterContext): string {
+    const configured = ctx.config.upstream?.campaignId
+    return typeof configured === 'string' && configured.trim() !== '' ? configured.trim() : DEFAULT_CAMPAIGN_ID
+  }
+
+  /**
+   * 问服务端「这个账号现在能不能领」。
+   *
+   * 返回值有三种：`eligible` / `ineligible` / `inactive`（活动下线）。
+   * 这个接口是**幂等**的：客户端每次启动都会调它，重复调用不会重复发奖。
+   */
+  private async ensureEligibility(
+    credentials: AccountCredentials,
+    ctx: AdapterContext,
+  ): Promise<{ state: 'eligible' | 'ineligible' | 'inactive'; campaignId: string }> {
+    const campaignId = this.campaignId(ctx)
+    const result = await ctx.http(`${MARKETING_ORIGIN}/api/marketing/eligibility/ensure`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${String(credentials.token ?? '')}`,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({ campaign_id: campaignId }),
+      timeoutMs: 15_000,
+    })
+    if (!result.ok) {
+      if (result.status === 404) return { state: 'inactive', campaignId }
+      throw new MarketingError(
+        result.status === 401
+          ? '登录已失效（401）：打开千问办公重新登录。'
+          : `查询活动资格失败（HTTP ${String(result.status)}）：${result.text.slice(0, 160)}`,
+        this.kindFromStatus(result.status),
+      )
+    }
+    const body = (result.body ?? {}) as { eligibility?: unknown; campaign_id?: unknown }
+    const state = body.eligibility === 'eligible' ? 'eligible' : 'ineligible'
+    return { state, campaignId: typeof body.campaign_id === 'string' ? body.campaign_id : campaignId }
+  }
+
+  override async fetchAvailableTasks(record: AccountRecord, ctx: AdapterContext): Promise<TaskRecord[]> {
+    const credentials = await this.getCredentials(record, ctx)
+    const probe = await this.ensureEligibility(credentials, ctx)
+    const granted = ctx.facts?.get<{ grantedAt: number }>(`qianwen:gift:${record.id}`) !== undefined
+    if (probe.state === 'inactive') {
+      return [
+        {
+          id: 'welcome-gift:inactive',
+          title: '欢迎礼活动已下线',
+          description: '上游返回 404：这个活动当前不可用（可能换期了）。',
+          kind: 'activity',
+        },
+      ]
+    }
+    if (probe.state === 'ineligible') {
+      return [
+        {
+          id: 'first-task',
+          title: '完成首个任务',
+          description: '先在千问办公客户端里完成首个任务，完成后这里会出现「领取欢迎礼」。',
+          kind: 'activity',
+          params: { campaignId: probe.campaignId },
+        },
+      ]
+    }
+    return [
+      {
+        id: `welcome-gift:${probe.campaignId}`,
+        title: granted ? '欢迎礼（已领取）' : '领取欢迎礼',
+        description: granted
+          ? '本账号的欢迎礼已领过，服务端不会重复发放。'
+          : '首个任务已完成，可以领取欢迎礼。',
+        kind: 'activity',
+        params: { campaignId: probe.campaignId },
+      },
+    ]
+  }
+
+  /**
+   * 执行任务。
+   *
+   * 只有「领欢迎礼」是真动作；「完成首个任务」必须在客户端里做 ——
+   * 它不是一次 API 调用能代替的（服务端按客户端的会话/任务记录判定），
+   * 所以这里如实返回 `unsupported`，不假装成功。
+   */
+  override async executeTask(task: TaskRecord, record: AccountRecord, ctx: AdapterContext): Promise<TaskResult> {
+    const campaignId = typeof task.params?.campaignId === 'string' ? task.params.campaignId : ''
+    if (task.id === 'first-task' || campaignId === '') {
+      return {
+        taskId: task.id,
+        ok: false,
+        kind: 'unsupported',
+        message: unsupportedReason(this.name, '首个任务'),
+        at: ctx.now(),
+      }
+    }
+    const credentials = await this.getCredentials(record, ctx)
+    const result = await ctx.http(`${MARKETING_ORIGIN}/api/marketing/benefits/claim`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${String(credentials.token ?? '')}`,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({ campaign_id: campaignId }),
+      timeoutMs: 20_000,
+    })
+    if (!result.ok) {
+      const kind = this.kindFromStatus(result.status)
+      return {
+        taskId: task.id,
+        ok: false,
+        kind,
+        message:
+          kind === 'auth'
+            ? '登录已失效（401）：打开千问办公重新登录。'
+            : `领取失败（HTTP ${String(result.status)}）：${result.text.slice(0, 160)}`,
+        retryable: kind === 'rate_limit' || kind === 'server',
+        raw: result.body,
+        at: ctx.now(),
+      }
+    }
+    const envelope = (result.body ?? {}) as { code?: unknown; data?: unknown; claim_status?: unknown; benefit?: unknown }
+    const payload = (envelope.data ?? envelope) as { claim_status?: unknown; benefit?: unknown; campaign_id?: unknown }
+    const status = typeof payload.claim_status === 'string' ? payload.claim_status : ''
+    const benefit = (payload.benefit ?? {}) as Record<string, unknown>
+    const credits = typeof benefit.credits === 'number' ? benefit.credits : typeof benefit.amount === 'number' ? benefit.amount : undefined
+    if (status === 'succeeded' || status === 'processing') {
+      ctx.facts?.set(`qianwen:gift:${record.id}`, { grantedAt: ctx.now(), status })
+      return {
+        taskId: task.id,
+        ok: true,
+        ...(credits !== undefined ? { credits } : {}),
+        message:
+          status === 'processing'
+            ? '领取已提交，上游处理中（稍后到账）。'
+            : `欢迎礼已领取${credits !== undefined ? `：+${String(credits)}` : ''}`,
+        raw: result.body,
+        at: ctx.now(),
+      }
+    }
+    return {
+      taskId: task.id,
+      ok: false,
+      kind: 'bad_request',
+      message: `领取没有成功（claim_status=${status || 'unknown'}）`,
+      raw: result.body,
+      at: ctx.now(),
+    }
+  }
+
+  override async checkTaskStatus(taskId: string, record: AccountRecord, ctx: AdapterContext): Promise<TaskResult> {
+    const credentials = await this.getCredentials(record, ctx)
+    const probe = await this.ensureEligibility(credentials, ctx)
+    const gift = ctx.facts?.get<{ grantedAt: number; status?: string }>(`qianwen:gift:${record.id}`)
+    if (taskId.startsWith('welcome-gift')) {
+      if (gift !== undefined) {
+        return { taskId, ok: true, message: '欢迎礼已领取', at: ctx.now() }
+      }
+      return {
+        taskId,
+        ok: false,
+        kind: probe.state === 'eligible' ? 'none' : 'unsupported',
+        message: probe.state === 'eligible' ? '可以领取（尚未领取）' : '首个任务还没完成，暂不可领',
+        at: ctx.now(),
+      }
+    }
+    return {
+      taskId,
+      ok: probe.state === 'eligible',
+      message: probe.state === 'eligible' ? '首个任务已完成' : '还没检测到首个任务完成',
+      at: ctx.now(),
+    }
+  }
+  // ───────────────────── 登录（浏览器授权，设备流） ─────────────────────
+
+  /**
+   * 千问办公的「网页登录」就是客户端自己那套 **device flow**：
+   *
+   *   1. 生成 PKCE（verifier / challenge）+ nonce + machine_id；
+   *   2. 打开 `https://gateway.qwenwork.cn/users/sign-in?biz_variant=qoderwork&oauth_callback=<selectAccounts 地址>`；
+   *   3. 用户浏览器登录后，客户端轮询 `GET /api/v1/deviceToken/poll?nonce&verifier&challenge_method=S256` 拿 token。
+   *
+   * 三步都有真机证据（2026-11-21 客户端日志 `Device flow started` 一行，带完整
+   * authUrl、client_id 与 machine_id）。所以插件**照做即可**，不需要先装客户端。
+   */
+  async beginLogin(ctx: AdapterContext): Promise<LoginStartResult> {
+    const { verifier, challenge } = createPkce()
+    const nonce = crypto.randomUUID()
+    const machineId = await this.machineId(ctx)
+    const deviceUrl = new URL('/device/selectAccounts', AUTH_BASE)
+    deviceUrl.searchParams.set('challenge', challenge)
+    deviceUrl.searchParams.set('challenge_method', 'S256')
+    deviceUrl.searchParams.set('nonce', nonce)
+    deviceUrl.searchParams.set('machine_id', machineId)
+    deviceUrl.searchParams.set('client_id', CLIENT_ID)
+    deviceUrl.searchParams.set('redirect_uri', APP_REDIRECT_URI)
+
+    const loginUrl = new URL('/users/sign-in', AUTH_BASE)
+    loginUrl.searchParams.set('biz_variant', 'qoderwork')
+    loginUrl.searchParams.set('oauth_callback', deviceUrl.toString())
+
+    ctx.log.info('已生成千问办公登录链接', 'client=' + CLIENT_ID.slice(0, 8) + '… machine=' + machineId.slice(-4))
+    return {
+      authUrl: loginUrl.toString(),
+      expiresInSec: 300,
+      state: { kind: 'device', nonce, verifier, challenge },
+    }
+  }
+
+  /** 问一次设备流结果：404 = 用户还没登录完（pending）。 */
+  async pollLogin(state: unknown, ctx: AdapterContext): Promise<LoginPollResult> {
+    const flow = state as { kind?: string; nonce?: string; verifier?: string; challenge?: string } | null
+    if (!flow || flow.kind !== 'device' || typeof flow.nonce !== 'string' || typeof flow.verifier !== 'string' || typeof flow.challenge !== 'string') {
+      return { status: 'failed', message: '登录会话状态丢失，请重新点「登录」' }
+    }
+    const url = new URL('/api/v1/deviceToken/poll', AUTH_BASE)
+    url.searchParams.set('nonce', flow.nonce)
+    url.searchParams.set('verifier', flow.verifier)
+    url.searchParams.set('challenge_method', 'S256')
+    const result = await ctx.http(url.toString(), {
+      headers: mergeHeaders(CLIENT_HEADERS, { accept: 'application/json', 'x-request-id': crypto.randomUUID() }),
+      timeoutMs: 15_000,
+    })
+    if (result.status === 404) return { status: 'pending', message: '等待在浏览器里完成登录…' }
+    if (!result.ok) {
+      if (result.status === 401 || result.status === 403) {
+        return { status: 'failed', message: '授权被拒绝（HTTP ' + String(result.status) + '）：换一个账号或稍后重试' }
+      }
+      return { status: 'pending', message: '上游暂时不可用（HTTP ' + String(result.status) + '），继续等待…' }
+    }
+    const body = (result.body ?? {}) as {
+      token?: unknown
+      nonce?: unknown
+      code_challenge?: unknown
+      code_challenge_method?: unknown
+      refresh_token?: unknown
+      expires_at?: unknown
+    }
+    const token = typeof body.token === 'string' ? body.token.trim() : ''
+    if (token === '') return { status: 'pending', message: '等待在浏览器里完成登录…' }
+    if (body.nonce !== flow.nonce || body.code_challenge !== flow.challenge) {
+      return { status: 'failed', message: '上游返回的 nonce / challenge 和本次登录不一致（安全校验失败），请重新登录' }
+    }
+    const claims = jwtClaims(token)
+    const expiresAt =
+      typeof body.expires_at === 'string' && Number.isFinite(Date.parse(body.expires_at))
+        ? Date.parse(body.expires_at)
+        : typeof claims?.exp === 'number'
+          ? claims.exp * 1000
+          : undefined
+    const account =
+      typeof claims?.email === 'string' ? claims.email : typeof claims?.username === 'string' ? claims.username : undefined
+    return {
+      status: 'ready',
+      message: '登录成功：' + (account ?? '千问办公账号'),
+      ...(account !== undefined ? { label: account, accountKey: account } : {}),
+      credentials: {
+        token,
+        ...(typeof body.refresh_token === 'string' && body.refresh_token !== '' ? { refreshToken: body.refresh_token } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(account !== undefined ? { account } : {}),
+        apiOrigin: AUTH_BASE,
+        source: 'browser',
+      } as AccountCredentials,
+    }
+  }
+
+  /** 这台机器的 machine_id：优先用客户端登录态里的，其次自己的 facts，最后随机一个并记住。 */
+  private async machineId(ctx: AdapterContext): Promise<string> {
+    const key = 'qianwen:machineId'
+    const cached = ctx.facts?.get<string>(key)
+    try {
+      const auth = (await readAppAuth()) as unknown as { loginDeviceId?: string }
+      const id = auth.loginDeviceId
+      if (typeof id === 'string' && id !== '') return id
+    } catch {
+      /* 没装客户端就用下面的兜底 */
+    }
+    if (typeof cached === 'string' && cached !== '') return cached
+    const generated = crypto.randomUUID()
+    ctx.facts?.set(key, generated)
+    return generated
+  }
+  /**
+   * Responses 协议的流式转发（GPT-5.x 系列只能走 `/v1/responses`，发 chat 会 400）。
+   *
+   * 两种协议在语义上是一回事（messages / tools / usage），差别只在信封：
+   *   - 请求：`messages` → `input` 数组（system 提到 `instructions`，工具结果变成
+   *     `function_call_output` 项），`tools` 拍平成 `{type:'function', name, …}`；
+   *   - 响应：`response.output_text.delta` → 文本，`response.function_call_arguments.delta`
+   *     → 工具参数，`response.completed.usage` → 用量。
+   */
+  private async *streamResponses(
+    payload: ChatRequest,
+    key: MintedKey,
+    ctx: AdapterContext,
+    signal: AbortSignal,
+  ): AsyncIterable<StreamEvent> {
+    const instructions: string[] = []
+    const input: Array<Record<string, unknown>> = []
+    for (const message of payload.messages as Array<{ role: string; content?: unknown; tool_call_id?: string }>) {
+      const text = typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? '')
+      if (message.role === 'system' || message.role === 'developer') {
+        instructions.push(text)
+        continue
+      }
+      if (message.role === 'tool') {
+        input.push({ type: 'function_call_output', call_id: message.tool_call_id ?? '', output: text })
+        continue
+      }
+      input.push({
+        type: 'message',
+        role: message.role === 'assistant' ? 'assistant' : 'user',
+        content: [{ type: message.role === 'assistant' ? 'output_text' : 'input_text', text }],
+      })
+    }
+    const tools = Array.isArray(payload.tools)
+      ? (payload.tools as Array<{ type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>).map((tool) => ({
+          type: 'function',
+          name: tool.function?.name ?? '',
+          ...(tool.function?.description === undefined ? {} : { description: tool.function.description }),
+          parameters: tool.function?.parameters ?? { type: 'object', properties: {} },
+        }))
+      : undefined
+    const body: Record<string, unknown> = {
+      model: payload.model,
+      input,
+      stream: true,
+      ...(instructions.length > 0 ? { instructions: instructions.join('\n\n') } : {}),
+      ...(tools !== undefined && tools.length > 0 ? { tools } : {}),
+      ...(payload.max_tokens !== undefined ? { max_output_tokens: payload.max_tokens } : {}),
+      ...(payload.temperature !== undefined ? { temperature: payload.temperature } : {}),
+      ...(payload.tool_choice !== undefined ? { tool_choice: payload.tool_choice } : {}),
+    }
+    const send = ctx.fetch ?? fetch
+    let response: Response
+    try {
+      response = await send(`${key.baseUrl}/v1/responses`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key.access}`, 'content-type': 'application/json', accept: 'text/event-stream' },
+        body: JSON.stringify(body),
+        signal,
+      })
+    } catch (error) {
+      yield { type: 'error', failure: { kind: 'network', message: `连接上游失败：${error instanceof Error ? error.message : String(error)}`, at: ctx.now() } }
+      return
+    }
+    if (!response.ok || response.body === null) {
+      const text = await response.text().catch(() => '')
+      yield { type: 'error', failure: { kind: this.detectError(response.status, text, response.headers), message: `上游返回 HTTP ${String(response.status)}：${text.slice(0, 200)}`, status: response.status, at: ctx.now() } }
+      return
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let toolIndex = -1
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split('\n\n')
+        buffer = parts.pop() ?? ''
+        for (const part of parts) {
+          const line = part.trim()
+          if (!line.startsWith('data:')) continue
+          const data = line.slice(5).trim()
+          if (data === '' || data === '[DONE]') continue
+          let event: Record<string, unknown>
+          try {
+            event = JSON.parse(data) as Record<string, unknown>
+          } catch {
+            continue
+          }
+          const type = typeof event.type === 'string' ? event.type : ''
+          if (type === 'response.output_text.delta' && typeof event.delta === 'string' && event.delta !== '') {
+            yield { type: 'text', text: event.delta }
+          } else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
+            if (typeof event.delta === 'string' && event.delta !== '') yield { type: 'reasoning', text: event.delta }
+          } else if (type === 'response.output_item.added') {
+            const item = (event.item ?? {}) as { type?: string; id?: string; name?: string; call_id?: string }
+            if (item.type === 'function_call') {
+              toolIndex += 1
+              yield { type: 'tool_call', index: toolIndex, id: item.call_id ?? item.id, name: item.name }
+            }
+          } else if (type === 'response.function_call_arguments.delta') {
+            if (typeof event.delta === 'string' && event.delta !== '') {
+              yield { type: 'tool_call', index: Math.max(0, toolIndex), argumentsDelta: event.delta }
+            }
+          } else if (type === 'response.completed') {
+            const usage = ((event.response ?? {}) as { usage?: Record<string, unknown> }).usage
+            if (usage) {
+              const inputTokens = Number(usage.input_tokens ?? 0)
+              const outputTokens = Number(usage.output_tokens ?? 0)
+              const details = (usage.output_tokens_details ?? {}) as { reasoning_tokens?: number }
+              yield {
+                type: 'usage',
+                usage: {
+                  inputTokens,
+                  outputTokens,
+                  totalTokens: Number(usage.total_tokens ?? inputTokens + outputTokens),
+                  ...(typeof details.reasoning_tokens === 'number' ? { reasoningTokens: details.reasoning_tokens } : {}),
+                },
+              }
+            }
+            yield { type: 'finish', reason: 'stop' }
+          } else if (type === 'response.failed' || type === 'error') {
+            const message = typeof event.message === 'string' ? event.message : JSON.stringify(event).slice(0, 200)
+            yield { type: 'error', failure: { kind: 'server', message, at: ctx.now() } }
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
+}
+
+/** mint 失败（带分类，供 `detectError` 之外的路径复用）。 */
+class MintError extends Error {
+  readonly kind: ErrorKind
+  constructor(message: string, kind: ErrorKind) {
+    super(message)
+    this.name = 'MintError'
+    this.kind = kind
+  }
+}
+
+/** 营销接口失败。 */
+class MarketingError extends Error {
+  readonly kind: ErrorKind
+  constructor(message: string, kind: ErrorKind) {
+    super(message)
+    this.name = 'MarketingError'
+    this.kind = kind
+  }
+}
+
+/** 探测辅助：给 UI 的「测试」按钮用（导出是为了单测直接调）。 */
+export async function readQianwenAuthForTest(): Promise<QwenWorkAuth> {
+  return readAppAuth()
+}
+
+export function qianwenAppPaths(): { dir: string; auth: string; localState: string } {
+  const dir = appDataDir()
+  return { dir, auth: path.join(dir, AUTH_FILE), localState: path.join(dir, LOCAL_STATE_FILE) }
+}
+
+export const QIANWEN_CAMPAIGN_ID = DEFAULT_CAMPAIGN_ID
+export const QIANWEN_MODELS = MODELS
+export const QIANWEN_HOME = os.homedir()

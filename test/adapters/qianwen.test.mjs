@@ -1,0 +1,249 @@
+/**
+ * 千问办公（qianwen）适配器单测。
+ *
+ * ## fixture 出处（2026-11-21 本机真打，客户端 2.1.0）
+ *
+ * | fixture | 出处 |
+ * |---|---|
+ * | `MINT_BODY` | `POST /api/desktop-sessions` **201**（只带 `Authorization: Bearer <JWT>`）|
+ * | `MINT_401` | 同上不带鉴权 → 401 `Request denied by JWT Auth check. JWT is missing.` |
+ * | `ELIGIBLE_BODY` | `POST /api/marketing/eligibility/ensure` **200** `{eligibility:"eligible",…}` |
+ * | `CLAIM_BODY` | claim 的信封形状（`{code:"ok",data:{…}}`，来自客户端 `benefitEnvelope`）|
+ *
+ * ⚠️ 没真打过的形状不编：claim 的**具体 benefici 内容**上游没回给我们看过，
+ * 所以这里只测「把 claim_status / credits 翻成 TaskResult」这条映射。
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { QianwenAdapter, QIANWEN_MODELS, QIANWEN_CAMPAIGN_ID } from '../../lib/adapters/qianwen.js'
+
+const silent = { debug() {}, info() {}, warn() {}, error() {}, child() { return silent } }
+
+const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.x'
+
+/** 造一个带内存 facts 的 ctx。 */
+function makeCtx(http, extra = {}) {
+  const facts = new Map()
+  return {
+    config: { upstream: {} },
+    log: silent,
+    http,
+    cache: { get: () => undefined, set() {}, delete() {}, keys: () => [] },
+    facts: { get: (k) => facts.get(k), set: (k, v) => facts.set(k, v) },
+    now: () => Date.now(),
+    ...extra,
+    factsStore: facts,
+  }
+}
+
+const record = (credentials = {}) => ({ id: 'qianwen:test', agentId: 'qianwen', label: 'test', credentials })
+
+const MINT_BODY = {
+  access_token: 'sk-mm-v1.test-token',
+  base_url: 'https://api9.qwenwork.cn',
+  expires_at_ms: Date.now() + 7_200_000,
+  ttl_ms: 7_200_000,
+  session_id: '00000000-0000-4000-8000-000000000000',
+}
+
+test('千问办公：模型表与客户端目录一一对齐（13 个 mode，含 price_factor 倍率）', () => {
+  assert.equal(QIANWEN_MODELS.length, 13)
+  const ids = QIANWEN_MODELS.map((m) => m.id)
+  assert.deepEqual(ids, [
+    'flash', 'pro', 'qwen4-max', 'qwen3.8-max-preview', 'qwen3.8-flash', 'ling-3.1-flash',
+    'deepseek-flash', 'deepseek-v4-pro', 'glm-5.3', 'glm-5.3-flash', 'kimi-k3.1-pro', 'minimax-m3.1-flash', 'step-5-preview',
+  ])
+  // GPT 槽位已按产品口径移除：客户端 UI 不展示的一律不出现
+  assert.equal(ids.some((id) => id.startsWith('gpt')), false)
+  const byId = new Map(QIANWEN_MODELS.map((m) => [m.id, m]))
+  assert.equal(byId.get('pro').multiplier, 1)
+  assert.equal(byId.get('flash').multiplier, 0.1)
+  assert.equal(byId.get('kimi-k3.1-pro').multiplier, 2.4)
+})
+
+test('千问办公：思考档位透传 reasoning_effort（核心层给什么就发什么）', async () => {
+  const bodies = []
+  const http = async (url) => {
+    if (url.endsWith('/api/desktop-sessions')) {
+      return { ok: true, status: 201, kind: 'none', headers: new Headers(), body: { access_token: 'sk-mm-v1.t', base_url: 'https://api9.example', expires_at_ms: Date.now() + 7_200_000, ttl_ms: 7_200_000 }, text: '{}' }
+    }
+    throw new Error('unexpected ' + url)
+  }
+  const ctx = makeCtx(http, {
+    fetch: async (url, init) => {
+      bodies.push(JSON.parse(init.body))
+      const sse = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+  const adapter = new QianwenAdapter()
+  for await (const _ of adapter.requestChatStream(
+    { model: 'pro', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high' },
+    record({ token: JWT }),
+    ctx,
+    new AbortController().signal,
+  )) {
+    void _
+  }
+  assert.equal(bodies[0].reasoning_effort, 'high')
+})
+
+test('千问办公：错误分类（401/403/404/429/5xx/400）', () => {
+  const adapter = new QianwenAdapter()
+  assert.equal(adapter.detectError(401, null, new Headers()), 'auth')
+  assert.equal(adapter.detectError(403, null, new Headers()), 'quota')
+  assert.equal(adapter.detectError(404, null, new Headers()), 'not_found')
+  assert.equal(adapter.detectError(429, null, new Headers()), 'rate_limit')
+  assert.equal(adapter.detectError(503, null, new Headers()), 'server')
+  // 未知模型也是 400 invalid_request（实测 qwen3-max / gpt-5.5）→ 归到 bad_request
+  assert.equal(adapter.detectError(400, { error: { code: 'invalid_request' } }, new Headers()), 'bad_request')
+})
+
+test('千问办公：对话把 reasoning_content 与 content 分开透传，且 key 只签一次', async () => {
+  const sse =
+    'data: {"choices":[{"delta":{"reasoning_content":"想一下"}}]}\n\n' +
+    'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n' +
+    'data: [DONE]\n\n'
+  let mintCalls = 0
+  const http = async (url) => {
+    if (url.endsWith('/api/desktop-sessions')) {
+      mintCalls++
+      return { ok: true, status: 201, kind: 'none', headers: new Headers(), body: MINT_BODY, text: JSON.stringify(MINT_BODY) }
+    }
+    throw new Error(`unexpected http ${url}`)
+  }
+  const ctx = makeCtx(http, {
+    fetch: async () =>
+      new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  })
+  const adapter = new QianwenAdapter()
+  const run = async () => {
+    const events = []
+    for await (const event of adapter.requestChatStream(
+      { model: 'qwen3.7-plus', messages: [{ role: 'user', content: 'hi' }] },
+      record({ token: JWT }),
+      ctx,
+      new AbortController().signal,
+    )) {
+      events.push(event)
+    }
+    return events
+  }
+  const first = await run()
+  assert.equal(first.some((e) => e.type === 'reasoning' && e.text === '想一下'), true)
+  assert.equal(first.some((e) => e.type === 'text' && e.text === '你好'), true)
+  await run()
+  assert.equal(mintCalls, 1, '第二次对话应该复用 2 小时 key')
+})
+
+test('千问办公：资格 eligible → 出现「领取欢迎礼」，ineligible → 出现「完成首个任务」', async () => {
+  const adapter = new QianwenAdapter()
+  const eligible = async (url) => {
+    assert.ok(url.includes('/api/marketing/eligibility/ensure'))
+    return {
+      ok: true,
+      status: 200,
+      kind: 'none',
+      headers: new Headers(),
+      body: { campaign_id: QIANWEN_CAMPAIGN_ID, eligibility: 'eligible', has_personal_account: true, should_redirect: false },
+      text: '{}',
+    }
+  }
+  const tasks = await adapter.fetchAvailableTasks(record({ token: JWT }), makeCtx(eligible))
+  assert.equal(tasks.length, 1)
+  assert.equal(tasks[0].id, `welcome-gift:${QIANWEN_CAMPAIGN_ID}`)
+  assert.equal(tasks[0].kind, 'activity')
+
+  const ineligible = async () => ({
+    ok: true,
+    status: 200,
+    kind: 'none',
+    headers: new Headers(),
+    body: { campaign_id: QIANWEN_CAMPAIGN_ID, eligibility: 'ineligible' },
+    text: '{}',
+  })
+  const tasks2 = await adapter.fetchAvailableTasks(record({ token: JWT }), makeCtx(ineligible))
+  assert.equal(tasks2[0].id, 'first-task')
+})
+
+test('千问办公：领欢迎礼成功 → ok + credits，并写幂等事实', async () => {
+  const adapter = new QianwenAdapter()
+  const http = async (url) => {
+    assert.ok(url.endsWith('/api/marketing/benefits/claim'))
+    return {
+      ok: true,
+      status: 200,
+      kind: 'none',
+      headers: new Headers(),
+      body: { code: 'ok', data: { campaign_id: QIANWEN_CAMPAIGN_ID, claim_status: 'succeeded', benefit: { credits: 100 } } },
+      text: '{}',
+    }
+  }
+  const ctx = makeCtx(http)
+  const result = await adapter.executeTask(
+    { id: `welcome-gift:${QIANWEN_CAMPAIGN_ID}`, title: '领取欢迎礼', kind: 'activity', params: { campaignId: QIANWEN_CAMPAIGN_ID } },
+    record({ token: JWT }),
+    ctx,
+  )
+  assert.equal(result.ok, true)
+  assert.equal(result.credits, 100)
+  assert.equal(ctx.factsStore.get('qianwen:gift:qianwen:test') !== undefined, true)
+
+  // 「完成首个任务」不能假装成功
+  const unsupported = await adapter.executeTask(
+    { id: 'first-task', title: '完成首个任务', kind: 'activity', params: { campaignId: QIANWEN_CAMPAIGN_ID } },
+    record({ token: JWT }),
+    ctx,
+  )
+  assert.equal(unsupported.ok, false)
+  assert.equal(unsupported.kind, 'unsupported')
+})
+
+test('千问办公：登录走浏览器设备流 —— 生成与客户端一致的那条 sign-in 链接', async () => {
+  const adapter = new QianwenAdapter()
+  const start = await adapter.beginLogin(
+    makeCtx(async () => ({ ok: true, status: 200, kind: 'none', headers: new Headers(), body: {}, text: '{}' })),
+  )
+  // 浏览器授权 = runtime 的默认形态（不声明 local），链接必须打到 sign-in
+  assert.equal(start.mode, undefined)
+  const url = new URL(start.authUrl)
+  assert.equal(url.origin + url.pathname, 'https://gateway.qwenwork.cn/users/sign-in')
+  assert.equal(url.searchParams.get('biz_variant'), 'qoderwork')
+  const callback = new URL(url.searchParams.get('oauth_callback'))
+  assert.equal(callback.pathname, '/device/selectAccounts')
+  assert.equal(callback.searchParams.get('client_id'), 'e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb')
+  assert.equal(callback.searchParams.get('redirect_uri'), 'qwenwork-cn://')
+  assert.equal(callback.searchParams.get('challenge_method'), 'S256')
+  assert.equal((callback.searchParams.get('challenge') ?? '').length, 43)
+  const state = start.state
+  assert.equal(state.kind, 'device')
+  assert.equal(typeof state.nonce, 'string')
+})
+
+test('千问办公：登录会话状态丢了要明确报错（不能当成成功）', async () => {
+  const adapter = new QianwenAdapter()
+  const outcome = await adapter.pollLogin(
+    null,
+    makeCtx(async () => ({ ok: true, status: 200, kind: 'none', headers: new Headers(), body: {}, text: '{}' })),
+  )
+  assert.equal(outcome.status, 'failed')
+  assert.match(outcome.message, /重新点「登录」/)
+})
+
+test('千问办公：401 领取 → auth 且不可重试', async () => {
+  const adapter = new QianwenAdapter()
+  const http = async () => ({ ok: false, status: 401, kind: 'auth', headers: new Headers(), body: null, text: '' })
+  const result = await adapter.executeTask(
+    { id: 'welcome-gift:x', title: '领取欢迎礼', kind: 'activity', params: { campaignId: 'x' } },
+    record({ token: JWT }),
+    makeCtx(http),
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'auth')
+  assert.equal(result.retryable, false)
+})
