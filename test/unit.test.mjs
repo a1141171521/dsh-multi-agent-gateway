@@ -707,6 +707,16 @@ test('WorkBuddy 默认签到：固定按北京时间执行，错过后仍在当�
   assert.equal(isDue(schedule, today, Date.parse('2026-11-21T09:15:00+08:00')), true)
   assert.equal(parseSchedule('every:600').source, 'every:600', '其他间隔任务保持原有表达式')
 })
+test('isDue：每日签到支持当天启动探测，之后仍按固定时刻兜底', () => {
+  const schedule = parseSchedule('daily-utc8:09:15')
+  const yesterday = Date.parse('2026-11-19T09:15:00+08:00')
+  const startup = Date.parse('2026-11-20T08:00:00+08:00')
+  const firstRunAt = Date.parse('2026-11-20T08:01:00+08:00')
+  assert.equal(isDue(schedule, yesterday, startup, firstRunAt, 12 * 60 * 60_000, true), false, '启动错峰尚未结束')
+  assert.equal(isDue(schedule, yesterday, firstRunAt, firstRunAt, 12 * 60 * 60_000, true), true, '启动后当天先检查一次')
+  assert.equal(isDue(schedule, firstRunAt, Date.parse('2026-11-20T08:02:00+08:00'), firstRunAt, 12 * 60 * 60_000, false), false, '本次启动已执行后不重复探测')
+  assert.equal(isDue(schedule, firstRunAt, Date.parse('2026-11-20T09:15:00+08:00'), firstRunAt, 12 * 60 * 60_000, false), true, '固定 09:15 仍作为后备检查')
+})
 test('matches：每天 08:30 只在这一分钟命中', () => {
   const schedule = parseSchedule('30 8 * * *')
   assert.equal(matches(schedule, new Date(2026, 0, 1, 8, 30)), true)
@@ -771,6 +781,41 @@ test('isDue：启动错峰没到时不抢跑（避免重启瞬间同时打上游
   assert.equal(isDue(schedule, lastRun, firstRunAt, firstRunAt, 12 * 60 * 60_000), true)
 })
 
+test('Scheduler：WorkBuddy 当天启动先检查一次，09:15 保留后备检查', async () => {
+  const yesterday = Date.parse('2026-11-19T09:15:00+08:00')
+  const bootAt = Date.parse('2026-11-20T08:00:00+08:00')
+  let now = bootAt + 60_000
+  const store = new Map([['checkin:workbuddy:account-1', yesterday]])
+  const runs = []
+  const scheduler = new Scheduler({
+    logger: silent,
+    getLastRun: (key) => store.get(key) ?? 0,
+    setLastRun: (key, at) => store.set(key, at),
+    now: () => now,
+  })
+  scheduler.register({
+    key: 'checkin:workbuddy:account-1',
+    title: 'WorkBuddy · 主号 · 每日签到',
+    schedule: 'daily-utc8:09:15',
+    firstRunDelayMs: 60_000,
+    startupProbe: true,
+    persistOnCompletion: true,
+    run: async (_signal, at) => { runs.push(at); return '今天已签到' },
+  })
+  scheduler.startedAt = bootAt
+  try {
+    const startup = await scheduler.runOnce()
+    assert.equal(startup.length, 1)
+    assert.equal(runs.length, 1)
+    now += 60_000
+    assert.equal((await scheduler.runOnce()).length, 0, '启动首检本进程只跑一次')
+    now = Date.parse('2026-11-20T09:15:00+08:00')
+    assert.equal((await scheduler.runOnce()).length, 1, '09:15 固定计划保留为后备')
+    assert.equal(runs.length, 2)
+  } finally {
+    scheduler.stop()
+  }
+})
 test('previousMatch：往前找最近一次命中，窗口内找不到返回 undefined', () => {
   const schedule = parseSchedule('30 10 * * *')
   const now = new Date(2026, 10, 14, 17, 20).getTime()

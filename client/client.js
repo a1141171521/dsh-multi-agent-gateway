@@ -2528,7 +2528,7 @@ window.__ModuleLoader__.load({
       return `<div class="mag-two">`
         + `<div class="mag-card"><div class="mag-module-hd"><b>每日签到</b>${badge(checkIn ? '已开启' : '已关闭', checkIn ? 'ok' : 'idle')}`
         + `<span class="mag-spacer"></span>${switchHTML('data-act="field-toggle" data-scope="agent" data-key="checkInEnabled"', checkIn)}</div>`
-        + `<p class="mag-hint">${esc(agent?.agentId === 'workbuddy' ? '国内版每日 09:15（北京时间）自动签到，错过后当天补跑。' : agent?.capabilities?.notes?.checkIn ?? '每日签到与活动任务分别配置。')}</p>`
+        + `<p class="mag-hint">${esc(agent?.agentId === 'workbuddy' ? '国内版默认：启动后当天检查，09:15（北京时间）后备。' : agent?.capabilities?.notes?.checkIn ?? '每日签到与活动任务分别配置。')}</p>`
         + `<div class="mag-kv">`
         + kv('签到时间', esc(valueOf('checkInCron') || '每天一次'))
         + kv('作用范围', '所有开启了「签到」开关的账号')
