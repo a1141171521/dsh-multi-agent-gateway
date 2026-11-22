@@ -1,7 +1,7 @@
 {
   "id": "dsh-multi-agent-gateway",
   "name": "Free Token",
-  "version": "0.3.16",
+  "version": "0.3.18",
   "main": "./lib/index.js",
   "type": "provider",
   "description": "统一多 Agent 账号管理、自动签到、额度拉取、活动任务与多账号智能路由；对 DSH 模型选择器按 Agent 分组上报模型并标注积分倍率。",
@@ -47,6 +47,12 @@
         "provider": "multiagent-qianwen",
         "displayName": "千问办公",
         "agentId": "qianwen",
+        "implemented": true
+      },
+      {
+        "provider": "multiagent-qianwen-intl",
+        "displayName": "千问办公国际版",
+        "agentId": "qianwen-intl",
         "implemented": true
       }
     ],

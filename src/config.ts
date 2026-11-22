@@ -80,6 +80,18 @@ export const AGENT_UPSTREAM_DEFAULTS: Record<string, Record<string, string>> = {
     modelsUrl: '',
     campaignId: 'hd_33f905bd-111b-4ce1-832b-01f1b06b306e',
   },
+  /**
+   * 千问办公国际版（QwenWork global，`%APPDATA%\QwenWork`）。
+   *
+   * 与国内版同一套 Electron 客户端与 MaaS 协议，只是授权域换成
+   * `gateway.qwenwork.ai`、余额域换成 `qwenwork.ai`；对话 base_url 仍由
+   * `POST /api/desktop-sessions` 现签现给。
+   */
+  'qianwen-intl': {
+    chatBaseUrl: '',
+    apiBaseUrl: 'https://qwenwork.ai',
+    modelsUrl: '',
+  },
 }
 
 /** 内置 Agent 的显示名（分组标题）。也用于「配置里没写这个 Agent」时补默认项。 */
@@ -90,6 +102,7 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
   'workbuddy-intl': 'WorkBuddy International',
   raccoon: '商汤小浣熊',
   qianwen: '千问办公',
+  'qianwen-intl': '千问办公国际版',
 }
 
 /**
@@ -124,6 +137,7 @@ export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
    */
   'raccoon',
   'qianwen',
+  'qianwen-intl',
 ]
 
 /**
@@ -374,7 +388,7 @@ const GatewaySchema = Schema.object({
  *
  * 用 dict 时路径里会出现 `agents.*.enabled` 这样的通配段，宿主**直接拒绝整份配置**
  * （真机上就是 `ValidationError: invalid config: $.agents.*.enabled …`，
- * 插件永远起不来）。所以七个内置 Agent 在这里逐条列出 ——
+ * 插件永远起不来）。所以内置 Agent 在这里逐条列出 ——
  * 加一个内置 Agent 时要同时改这里和 `AGENTS`（客户端）与 `builtinAdapters()`。
  *
  * ⚠️ **`extraAgents` 故意不写进 schema**：它是第三方适配器的 `Schema.dict(Schema.any())`，
@@ -402,7 +416,8 @@ export const Config = Schema.object({
     'workbuddy-intl': AgentSchema.description('WorkBuddy International'),
     raccoon: AgentSchema.description('商汤小浣熊'),
     qianwen: AgentSchema.description('千问办公'),
-  }).description('按 Agent 的配置（固定四个分组，键就是 agentId）。'),
+    'qianwen-intl': AgentSchema.description('千问办公国际版'),
+  }).description('按 Agent 的配置（固定分组，键就是 agentId）。'),
 })
 
 /** 配置的 TypeScript 形状（`Schema` 的静态类型不好直接取，这里手写一份）。 */

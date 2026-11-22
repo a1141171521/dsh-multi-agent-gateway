@@ -1538,6 +1538,7 @@ test('注册表：内置清单包含五个平台（Trae / Qoder 已下架，千�
     'workbuddy-intl',
     'raccoon',
     'qianwen',
+    'qianwen-intl',
   ])
   for (const adapter of adapters) {
     const check = validateAdapter(adapter)
@@ -2834,13 +2835,13 @@ test('内置适配器：五个平台全部已真实现（Trae / Qoder 已下架�
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
   // 2026-11-02 Trae 下架、2026-11-15 Qoder / Qoder CN 永久隐藏后，注册表里是四个平台。
-  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon']) {
+  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']) {
     assert.equal(byId.get(id)?.implemented, true, `${id} 应当已实现`)
     assert.equal(byId.get(id)?.capabilities.chat, true, `${id} 应当声明支持对话`)
   }
   assert.deepEqual(
     adapters.map((item) => item.id),
-    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen'],
+    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl'],
   )
   // 骨架工厂仍然存在（新增平台时的起点），只是当前没有平台停在骨架状态。
   assert.deepEqual([...SKELETON_IDS], ['workbuddy', 'workbuddy-intl'])

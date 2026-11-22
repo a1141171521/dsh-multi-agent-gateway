@@ -336,3 +336,43 @@ WorkBuddy
 
 额度页读的是**真实积分余额**：`GET https://qwenwork.cn/user/v2/quota` → `data.remaining`（单位积分）。
 套餐上限（10 万次/月、5GB/月、5 个页面）在「额度详情」里作为附带信息显示。
+
+## 12. 千问办公国际版（QwenWork global）
+
+国际版与国内版可以同时装、同时登录，插件里是两个独立分组：`千问办公` 和
+`千问办公国际版`；账号、额度、模型互不混用。
+
+**登录方式（任选一种）**
+
+1. **零配置（推荐）**：本机打开 QwenWork 国际版并登录 → 插件「千问办公国际版」
+   标签页 → 「新增账号」→ 只填标签、凭证留空 → 点「添加」。插件会读
+   `%APPDATA%\QwenWork\auth-v2.dat`（同样是 Chromium `v10` + DPAPI），拿 JWT 去
+   `https://gateway.qwenwork.ai/api/desktop-sessions` 换 2 小时的模型 key。
+2. **网页登录**：点「登录」，按弹框里的 `https://gateway.qwenwork.ai/users/sign-in?...`
+   完成浏览器授权；插件轮询 `/api/v1/deviceToken/poll` 后自动加账号。
+3. **手动 token**：把 `auth-v2.dat` 解出来的 JWT（7 天有效）粘进「token」框。
+
+**模型目录（2026-11-22 官方 `GET /api/desktop/chat-modes`，9 个）**
+
+| 模型 id | 显示名 | 倍率 | 视觉 |
+|---|---|---|---|
+| `qwen3.8-flash` | 标准 | ×0.1 | ✓ |
+| `glm-5.3` | 高级 | ×1 | |
+| `gpt-6.1-sol` | 旗舰 | ×1 | ✓ |
+| `qwen4-max` | Qwen4-Max | ×1.4 | ✓ |
+| `qwen3.8-max` | Qwen3.8-Max | ×1.9 | ✓ |
+| `deepseek-flash` | DeepSeek-V4.1-Flash | ×0.2 | |
+| `glm-5.3-flash` | GLM-5.3-Flash | ×0.2 | ✓ |
+| `kimi-k3.1-pro` | Kimi-K3.1-Pro | ×2.6 | ✓ |
+| `minimax-m3.1-flash` | MiniMax-M3.1-Flash | ×0.2 | ✓ |
+
+> 官方目录里 `glm-5.3` 出现两次（「高级」和「GLM-5.3」）；客户端对重复 key
+> 保留第一条，插件也照做，所以列表里只有一个 `glm-5.3`（显示「高级」）。
+
+**思考档位**：`qwen3.8-flash` / `glm-5.3` / `qwen4-max` / `qwen3.8-max` /
+`deepseek-flash` / `glm-5.3-flash` / `kimi-k3.1-pro` 七档全可传；
+`gpt-6.1-sol` 只接受 `low` 及以上，`minimax-m3.1-flash` 只接受 `minimal` 及以上，
+插件会按模型声明过滤，不会把 `none` 发成 400。
+
+**额度**：`GET https://qwenwork.ai/user/v2/quota` → `data.remaining`（美元余额）。
+国际版**没有**欢迎礼 / 活动任务接口，任务页为空是正常的，不是故障。

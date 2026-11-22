@@ -100,7 +100,7 @@ window.__ModuleLoader__.load({
     // Trae 已下架（issue #9：没有实现登录，入口只会报「获取授权链接失败」），
     // 其它已下架平台也一并去掉，
     // 避免设置页还留着点了没用的页签。
-    const AGENTS = ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen']
+    const AGENTS = ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']
 
     /**
      * 声明式配置字段表：**path 是相对当前选中 Agent 的**。
@@ -1862,7 +1862,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 平台顺序（与宿主 registry 一致）。 */
-    const PLATFORM_ORDER = ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen']
+    const PLATFORM_ORDER = ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']
     /** 平台头像缩写（与原型一致，别再拿 name.slice(0,2) 拼出「OP」这种）。 */
     const AVATAR = {
       opencode: 'OC',
@@ -1873,6 +1873,8 @@ window.__ModuleLoader__.load({
       raccoon: '浣熊',
       // 千问办公 → 千问。两字，和「浣熊」一样避免字母缩写撞车。
       qianwen: '千问',
+      // 国际版用 QW（QwenWork），与国内版的「千问」区分。
+      'qianwen-intl': 'QW',
     }
     /** 头像文字：优先用映射，未知平台退回名字前两个字母。 */
     function avatarOf(agent) {
