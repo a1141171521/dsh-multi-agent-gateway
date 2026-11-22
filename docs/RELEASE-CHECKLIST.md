@@ -118,7 +118,7 @@ node test/live-load.mjs --agent workbuddy --requests 16 --concurrency 8 # 并发
 
 | 版本 | 日期 | 机械门禁 | 真机负载 | 备注 |
 |---|---|---|---|---|
-| 0.3.18（对外） | 2026-11-22 | 767/767 · 87/87 · 冒烟 ✓ · build-check ✓ · 扫描 ✓ | 真机：QwenWork 国际版 2.0.0 / build 26111901；mint 201 → `api1.qwenwork.ai`；9 个模型全部 200；流式 reasoning/content 分离；tools 200；quota 200（约 698.8 美元余额） | 新增千问办公国际版（自动读 `%APPDATA%\QwenWork` 登录态 + 设备流；`gateway.qwenwork.ai/api/desktop-sessions`；9 个官方 chat-modes 模型；gpt/minimax 档位按模型过滤；国际版无欢迎礼接口） |
+| 0.3.19（对外） | 2026-11-22 | 770/770 · 87/87 · 冒烟 ✓ · build-check ✓ · 扫描 ✓ | 真机：QwenWork 国际版 2.0.0 / build 26111901；mint 201 → `api1.qwenwork.ai`；实时目录 9 个模型全部 200；流式 reasoning/content 分离；tools 200；quota 200（约 694 美元余额） | 新增千问办公国际版（自动读 `%APPDATA%\QwenWork` 登录态 + 设备流；`gateway.qwenwork.ai/api/desktop-sessions`；模型目录改为实时 `chat-modes` + 6h 缓存 + 静态兜底；gpt/minimax 档位按模型过滤；国际版无欢迎礼接口） |
 | 0.3.16 | 2026-11-21 | 760/760 · 87/87 · 冒烟 ✓ · build-check ✓ · 扫描 ✓ | 真机：千问办公 13 个模型全部 200；余额 2099→2077 实时可读；reasoning_effort 7 档全 200（low=0 / high=6 reasoning tokens）；欢迎礼资格 eligible | 新增千问办公平台（网页设备流登录 + 本机登录态导入；MaaS key 2 小时自动续签；13 个模型与客户端目录一致、倍率取 price_factor；真实积分余额；思考档位可调；领取欢迎礼活动任务） |
 | 0.3.29 | 2026-11-21 | 751/751 · 87/87 · 冒烟 ✓ · build-check ✓ · 扫描 ✓ | 待真机：重启后当天首检 + 09:15 后备 | WorkBuddy 默认启动后按账号错峰检查；已签到写 UTC+8 幂等标识；失败 30 分钟后补试一次，09:15 后备；自定义 cron 保持原行为 |
 

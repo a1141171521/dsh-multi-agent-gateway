@@ -12,6 +12,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  QianwenAdapter,
   QianwenIntlAdapter,
   QIANWEN_INTL_MODELS,
   qianwenIntlAppPaths,
@@ -42,6 +43,52 @@ const MINT_BODY = {
   expires_at_ms: Date.now() + 7_200_000,
   ttl_ms: 7_200_000,
   session_id: '00000000-0000-4000-8000-000000000000',
+}
+
+const LIVE_CATALOG = {
+  schema_version: 2,
+  catalog: [
+    {
+      key: 'qwen3.8-flash',
+      i18n: { display_name: { zh: '实时标准', en: 'Live Standard' }, description: { zh: '实时描述' } },
+      price_factor: 0.2,
+      is_reasoning: true,
+      is_vl: true,
+      max_input_tokens: 500000,
+      enable: true,
+    },
+    {
+      key: 'gpt-6.1-sol',
+      i18n: { display_name: { zh: '实时旗舰' } },
+      price_factor: 2,
+      is_reasoning: true,
+      is_vl: true,
+      max_input_tokens: 1000000,
+      enable: true,
+    },
+    {
+      key: 'glm-5.3',
+      i18n: { display_name: { zh: '高级' } },
+      price_factor: 1,
+      is_reasoning: true,
+      is_vl: false,
+      enable: true,
+    },
+    {
+      key: 'glm-5.3',
+      i18n: { display_name: { zh: '重复 GLM' } },
+      price_factor: 9,
+      enable: true,
+    },
+    {
+      key: 'brand-new-model',
+      i18n: { display_name: { zh: '新模型' } },
+      price_factor: 0.5,
+      is_reasoning: true,
+      is_vl: false,
+      enable: true,
+    },
+  ],
 }
 
 test('千问国际版：模型表与官方 catalog 对齐（去重后 9 个，保留首条 glm-5.3）', () => {
@@ -149,6 +196,80 @@ test('千问国际版：模型元数据按模型声明 efforts，不把七档一
   assert.equal(minimax.reasoningEfforts.includes('none'), false)
   assert.equal(flash.reasoningEfforts.includes('none'), true)
   assert.equal(gpt.contextWindow, 1_000_000)
+})
+
+test('千问国际版：模型目录实时拉取，重复 key 保留首条，未知模型不编造档位', async () => {
+  const calls = []
+  const http = async (url) => {
+    calls.push(url)
+    return {
+      ok: true,
+      status: 200,
+      kind: 'none',
+      headers: new Headers(),
+      body: LIVE_CATALOG,
+      text: JSON.stringify(LIVE_CATALOG),
+    }
+  }
+  const adapter = new QianwenIntlAdapter()
+  const list = await adapter.getModelMetaList(record({ token: JWT }), makeCtx(http))
+  assert.equal(calls[0], 'https://gateway.qwenwork.ai/api/desktop/chat-modes')
+  assert.deepEqual(list.map((m) => m.id), ['qwen3.8-flash', 'gpt-6.1-sol', 'glm-5.3', 'brand-new-model'])
+  assert.equal(list[0].name, '实时标准')
+  assert.equal(list[0].description, '实时描述')
+  assert.equal(list[0].multiplier, 0.2)
+  assert.equal(list[0].contextWindow, 500000)
+  assert.equal(list[1].name, '实时旗舰')
+  assert.equal(list[1].reasoningEfforts.includes('none'), false)
+  // 第二个 glm-5.3 是重复项，保留首条「高级」和 ×1
+  assert.equal(list[2].name, '高级')
+  assert.equal(list[2].multiplier, 1)
+  // 静态表里没有的新模型可以出现，但不会凭空声明思考档位
+  assert.equal(list[3].name, '新模型')
+  assert.deepEqual(list[3].reasoningEfforts, [])
+  assert.equal(adapter.modelListSource(), 'live')
+})
+
+test('千问国际版：目录接口失败时回退静态表，不把选择器清空', async () => {
+  const adapter = new QianwenIntlAdapter()
+  const list = await adapter.getModelMetaList(record({ token: JWT }), makeCtx(async () => ({
+    ok: false,
+    status: 500,
+    kind: 'server',
+    headers: new Headers(),
+    body: { error: 'boom' },
+    text: '{"error":"boom"}',
+  })))
+  assert.equal(list.length, QIANWEN_INTL_MODELS.length)
+  assert.equal(list[0].id, 'qwen3.8-flash')
+  assert.equal(adapter.modelListSource(), 'fallback')
+})
+
+test('千问国内版：也能实时拉同一套 chat-modes 目录', async () => {
+  const calls = []
+  const http = async (url) => {
+    calls.push(url)
+    return {
+      ok: true,
+      status: 200,
+      kind: 'none',
+      headers: new Headers(),
+      body: {
+        qwork: [
+          { key: 'flash', i18n: { display_name: { zh: '实时标准' } }, price_factor: 0.1, is_reasoning: true, is_vl: true, enable: true },
+          { key: 'cn-new-model', i18n: { display_name: { zh: '国内新模型' } }, price_factor: 0.3, is_reasoning: true, is_vl: false, enable: true },
+        ],
+      },
+      text: '{}',
+    }
+  }
+  const adapter = new QianwenAdapter()
+  const list = await adapter.getModelMetaList(record({ token: JWT }), makeCtx(http))
+  assert.equal(calls[0], 'https://gateway.qwenwork.cn/api/desktop/chat-modes')
+  assert.deepEqual(list.map((m) => m.id), ['flash', 'cn-new-model'])
+  assert.equal(list[0].name, '实时标准')
+  assert.equal(list[1].name, '国内新模型')
+  assert.equal(adapter.modelListSource(), 'live')
 })
 
 test('千问国际版：余额接口走 qwenwork.ai/user/v2/quota', async () => {

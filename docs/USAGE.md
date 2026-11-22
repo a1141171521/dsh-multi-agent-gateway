@@ -300,7 +300,8 @@ WorkBuddy
 2. 插件会去读 `%APPDATA%\QwenWorkCN\auth-v2.dat`（Chromium `v10` 封装，
    用 `Local State` 里的 DPAPI 钥匙解），解开后拿 JWT 去换 2 小时的模型 key；
 3. 点「测活」应返回「已连接（模型服务 api9.qwenwork.cn，key 有效期至 …）」；
-4. 对话直接用，**13 个模型与客户端目录一一对应**（倍率就是目录里的 `price_factor`）：
+4. 对话直接用，模型目录会优先实时拉 `GET /api/desktop/chat-modes`（6 小时缓存），
+   失败才回退下面这张内置表；**13 条内置模型与客户端目录一一对应**（倍率就是目录里的 `price_factor`）：
 
    | 模型 id | 显示名 | 倍率 | 视觉 |
    |---|---|---|---|
@@ -352,7 +353,13 @@ WorkBuddy
    完成浏览器授权；插件轮询 `/api/v1/deviceToken/poll` 后自动加账号。
 3. **手动 token**：把 `auth-v2.dat` 解出来的 JWT（7 天有效）粘进「token」框。
 
-**模型目录（2026-11-22 官方 `GET /api/desktop/chat-modes`，9 个）**
+**模型目录（优先实时拉取，6 小时缓存）**
+
+插件在模型页刷新 / 每 6 小时的目录任务里会请求
+`GET https://gateway.qwenwork.ai/api/desktop/chat-modes`，拿到当前账号可见的
+全部模型；接口失败、超时或返回空目录时回退到下面这份内置表（2026-11-22 快照，9 个）：
+
+
 
 | 模型 id | 显示名 | 倍率 | 视觉 |
 |---|---|---|---|
