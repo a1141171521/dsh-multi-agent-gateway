@@ -2628,6 +2628,47 @@ test('总览「最近失败」：必须带账号列，否则看得到限流却�
   panel.dispose()
 })
 
+// ───────── 第三方推荐位（2026-11-22） ─────────
+//
+// 用户要求给自家中转站打广告，位置定为「总览 hero 下方常驻细条」+「设置 →
+// 关于固定一行」。必须钉住三件事：位置在首屏但不挡操作、链接是裸地址、没有
+// 关闭按钮（用户明确要求不要关闭）。
+
+test('第三方推荐：总览 hero 下方常驻细条 + 设置关于固定入口，裸链接且不可关闭', () => {
+  const overview = dashboardWith({ page: 'overview' })
+  const html = overview.html
+
+  assert.ok(html.includes('<div class="mag-promo"'), '总览没有推荐细条')
+  assert.ok(html.includes('第三方推荐'), '广告必须明确标成第三方，不能伪装成插件功能')
+  assert.ok(html.includes('摘星AI 中转站'), '推荐位要有站点名')
+  assert.ok(html.includes('Claude / GPT / Gemini / Grok'), '推荐位要写清楚中转站提供什么')
+  assert.ok(
+    html.indexOf('mag-hero') < html.indexOf('mag-promo')
+      && html.indexOf('mag-promo') < html.indexOf('mag-kpis'),
+    '推荐条必须夹在 hero 与 KPI 之间',
+  )
+  assert.match(
+    html,
+    /<a class="mag-btn mag-btn-sm mag-btn-brand" href="https:\/\/zx\.bigmodel\.tech\/" target="_blank" rel="noopener noreferrer">/,
+    '总览推荐链接必须新标签打开、带 noopener noreferrer',
+  )
+  assert.ok(!html.includes('zx.bigmodel.tech/?'), '链接必须是裸地址，不带任何参数')
+  assert.ok(!html.includes('promo-close') && !html.includes('data-act="promo-close"'), '用户要求细条不可关闭')
+  overview.panel.dispose()
+
+  const settings = dashboardWith({ page: 'settings' })
+  const about = settings.html
+  assert.ok(about.includes('id="mag-about"'), '关于卡片要有稳定 id（更新卡片的切片也依赖它）')
+  assert.ok(about.includes('推荐中转站'), '设置 → 关于没有推荐入口')
+  assert.match(
+    about,
+    /<a class="mag-link" href="https:\/\/zx\.bigmodel\.tech\/" target="_blank" rel="noopener noreferrer">摘星AI · zx\.bigmodel\.tech ↗<\/a>/,
+    '关于卡片里的链接必须是裸地址、新标签打开',
+  )
+  assert.ok(!about.includes('data-act="promo-close"'), '设置页也不该有关闭按钮')
+  settings.panel.dispose()
+})
+
 // ───────── 请求日志「账号 / 结果」两格的三态与分类（2026-10-27） ─────────
 //
 // 用户拿着一张日志截图问「是不是授权过期了」。那张图里 11 行失败，账号列
