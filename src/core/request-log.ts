@@ -371,10 +371,13 @@ export class RequestLog {
       return
     }
 
-    // 升级前没有 stats 文件：只能用还留在明细里的记录回填。旧数据超过
-    // maxEntries 的部分已经不在磁盘上，无法凭空恢复，但至少不会从 0 开始。
+    // 升级前没有 stats 文件：用磁盘上还留着的明细做一次性回填。磁盘上限
+    // （maxEntries × 1.5）比内存环形缓冲大，能多救回一部分历史；再早的已经
+    // 被滚动删掉，无法凭空恢复，但至少不会从 0 开始。
     this.stats = emptyStats(dayKey(Date.now()))
-    for (const entry of [...this.entries].reverse()) {
+    const diskRows = this.file.tail(Math.floor(this.maxEntries * 1.5)) as RequestLogEntry[]
+    for (const entry of diskRows) {
+      if (entry === null || typeof entry !== 'object' || typeof entry.ts !== 'number') continue
       applyStatsEntry(this.stats, entry, dayKey(entry.ts) === this.stats.todayKey)
     }
     if (this.stats.total > 0) this.persistStats()

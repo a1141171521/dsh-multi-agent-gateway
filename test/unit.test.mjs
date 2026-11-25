@@ -2670,6 +2670,33 @@ test('RequestLog：调用次数统计不受 2000 条明细上限影响（全量�
   }
 })
 
+test('RequestLog：升级时从磁盘明细回填，能多救回环形缓冲外的历史', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mag-req-seed-'))
+  try {
+    const path = join(dir, 'requests.jsonl')
+    const now = Date.now()
+    const lines = []
+    for (let index = 0; index < 75; index += 1) {
+      lines.push(JSON.stringify({
+        ts: now,
+        agentId: 'opencode',
+        agentName: 'OpenCode',
+        model: 'free-a',
+        accountId: null,
+        ok: true,
+        durationMs: 1,
+      }))
+    }
+    writeFileSync(path, `${lines.join('\n')}\n`, 'utf8')
+
+    const log = new RequestLog(path, { maxEntries: 50 })
+    assert.equal(log.list().total, 50, '内存明细仍按 50 条上限')
+    assert.equal(log.summary(now).total, 75, '没有 stats 文件时要从磁盘 75 条明细回填')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('RequestLog：重启后从磁盘恢复', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mag-req2-'))
   try {
