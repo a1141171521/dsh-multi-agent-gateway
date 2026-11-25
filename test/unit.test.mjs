@@ -2613,6 +2613,63 @@ test('RequestLog：新的在前、分页、容量上限、清空', () => {
   }
 })
 
+test('RequestLog：调用次数统计不受 2000 条明细上限影响（全量统计 + 跨重启）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mag-req-stats-'))
+  try {
+    const path = join(dir, 'requests.jsonl')
+    const log = new RequestLog(path, { maxEntries: 50 })
+    const now = Date.now()
+    for (let index = 0; index < 60; index += 1) {
+      log.record({
+        agentId: 'opencode',
+        agentName: 'OpenCode',
+        model: 'free-a',
+        accountId: null,
+        ok: index % 3 !== 0,
+        durationMs: 1000,
+        ttftMs: 100,
+        tps: 10,
+        inputTokens: 1,
+        outputTokens: 2,
+        ts: now,
+      })
+    }
+
+    // 明细只保留最近 50 条，但统计必须记住全部 60 次。
+    assert.equal(log.list().total, 50, '日志页仍只保留最近 50 条明细')
+    const summary = log.summary(now)
+    assert.equal(summary.total, 60, '总调用次数不能被明细环形缓冲截断')
+    assert.equal(summary.today, 60, '今日调用次数也必须按全量统计')
+    assert.equal(summary.ok, 40)
+    assert.equal(summary.failed, 20)
+    assert.equal(summary.inputTokens, 60)
+    assert.equal(summary.outputTokens, 120)
+    assert.equal(summary.todayInputTokens, 60)
+    assert.equal(summary.todayOutputTokens, 120)
+    assert.equal(summary.avgTtftMs, 100)
+    assert.equal(summary.avgTps, 10)
+    const model = summary.byModel.find((row) => row.model === 'free-a')
+    assert.equal(model.calls, 60, '模型维度也要跨过明细上限')
+    const agent = summary.byAgent.find((row) => row.agentId === 'opencode')
+    assert.equal(agent.calls, 60, '平台维度也要跨过明细上限')
+
+    // 重启后统计仍在：它落在 requests.jsonl.stats.json，不依赖内存。
+    const restarted = new RequestLog(path, { maxEntries: 50 })
+    const afterRestart = restarted.summary(now)
+    assert.equal(afterRestart.total, 60, '重启后总调用次数不能回到 50')
+    assert.equal(afterRestart.today, 60)
+    assert.equal(afterRestart.byModel.find((row) => row.model === 'free-a').calls, 60)
+
+    restarted.clear()
+    const cleared = restarted.summary(now)
+    assert.equal(cleared.total, 0)
+    assert.equal(cleared.today, 0)
+    assert.equal(restarted.list().total, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('RequestLog：重启后从磁盘恢复', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mag-req2-'))
   try {
@@ -2749,6 +2806,13 @@ test('RequestLog.summary：按模型/平台汇总，均值各算各的', () => {
     assert.equal(summary.failed, 1)
     assert.equal(summary.inputTokens, 300)
     assert.equal(summary.outputTokens, 50)
+    assert.equal(summary.todayInputTokens, 300, '今日输入 token 只算今天的记录')
+    assert.equal(summary.todayOutputTokens, 50, '今日输出 token 只算今天的记录')
+    assert.equal(summary.todayReasoningTokens, 0)
+    const tomorrow = log.summary(now + 86_400_000)
+    assert.equal(tomorrow.today, 0, '跨天后今日请求从 0 开始')
+    assert.equal(tomorrow.todayOutputTokens, 0, '跨天后今日 token 也归零')
+    assert.equal(tomorrow.total, 4, '累计统计不受跨天影响')
     assert.equal(summary.avgTtftMs, 500)
     assert.equal(summary.avgTps, 50)
 

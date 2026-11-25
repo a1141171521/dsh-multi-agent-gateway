@@ -19,7 +19,7 @@
  * 几万 tok/s，把整页的均值带飞。
  */
 
-import { JsonlLog } from './store.js'
+import { JsonlLog, readJsonSafe, writeJsonAtomic } from './store.js'
 import type { ErrorKind, Logger } from './types.js'
 
 /** 一条请求记录。字段全部是可选的「不知道就不写」，不拿 0 冒充未知。 */
@@ -106,6 +106,60 @@ export interface RequestLogEntry {
   error?: string
 }
 
+/**
+ * **全量聚合统计**。
+ *
+ * 为什么不直接从 `entries` 算总览：`entries` 是最近 `maxEntries` 条的环形缓冲，
+ * 满了以后旧记录会被丢掉。用它算「总调用次数」会在 2000 次封顶，用户看到
+ * 的数字从此不再增长。统计必须单独持久化，和用于「日志页」的明细缓冲分开。
+ *
+ * 统计只保留数字与模型/平台维度，不保留请求体、响应体或凭证。
+ */
+interface RequestStatsModel {
+  agentId: string
+  model: string
+  calls: number
+  failed: number
+  inputTokens: number
+  outputTokens: number
+  ttftSum: number
+  ttftCount: number
+  tpsSum: number
+  tpsCount: number
+}
+
+interface RequestStatsAgent {
+  agentId: string
+  agentName: string
+  calls: number
+  failed: number
+  /** 这个平台出现过的模型 id；只用来算去重后的模型数。 */
+  models: string[]
+}
+
+interface RequestStats {
+  version: 1
+  total: number
+  ok: number
+  failed: number
+  inputTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  /** 今天的 token 数；全部为 0 表示今天还没有记录。 */
+  todayInputTokens: number
+  todayOutputTokens: number
+  todayReasoningTokens: number
+  ttftSum: number
+  ttftCount: number
+  tpsSum: number
+  tpsCount: number
+  /** 当前统计日（本地日期）与当天调用数。跨天时由 record() 切换。 */
+  todayKey: string
+  today: number
+  byModel: Record<string, RequestStatsModel>
+  byAgent: Record<string, RequestStatsAgent>
+}
+
 /** 汇总视图（总览页的 KPI 与汇总表）。 */
 export interface RequestSummary {
   total: number
@@ -116,6 +170,10 @@ export interface RequestSummary {
   inputTokens: number
   outputTokens: number
   reasoningTokens: number
+  /** 今天的 token 数（按本地日期切）；总览的「今日输出 token」用这个。 */
+  todayInputTokens: number
+  todayOutputTokens: number
+  todayReasoningTokens: number
   /** 平均首字延迟；没有样本时 null。 */
   avgTtftMs: number | null
   /** 平均解码速度；没有样本时 null。 */
@@ -158,42 +216,178 @@ function dayKey(ts: number): string {
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
 }
 
-/** 平均值的辅助：忽略 undefined，空集返回 null。 */
-function mean(values: readonly number[]): number | null {
-  if (values.length === 0) return null
-  let sum = 0
-  for (const value of values) sum += value
-  return Math.round((sum / values.length) * 10) / 10
+/** 平均值：由累加和与样本数算，避免长期统计要保留所有样本。 */
+function meanOf(sum: number, count: number): number | null {
+  if (count <= 0) return null
+  return Math.round((sum / count) * 10) / 10
+}
+
+/** 空统计。`todayKey` 传当前本地日期，保证「今天」从 0 开始。 */
+function emptyStats(todayKey: string): RequestStats {
+  return {
+    version: 1,
+    total: 0,
+    ok: 0,
+    failed: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    todayInputTokens: 0,
+    todayOutputTokens: 0,
+    todayReasoningTokens: 0,
+    ttftSum: 0,
+    ttftCount: 0,
+    tpsSum: 0,
+    tpsCount: 0,
+    todayKey,
+    today: 0,
+    byModel: {},
+    byAgent: {},
+  }
+}
+
+/**
+ * 把一条明细并入全量统计。
+ *
+ * `countToday` 由调用方判断：只有记录时间落在「当前统计日」才加今天的数；
+ * 补录昨天/更早的记录不能污染今天的 KPI。
+ */
+function applyStatsEntry(stats: RequestStats, entry: RequestLogEntry, countToday: boolean): void {
+  stats.total += 1
+  if (entry.ok) stats.ok += 1
+  else stats.failed += 1
+  stats.inputTokens += entry.inputTokens ?? 0
+  stats.outputTokens += entry.outputTokens ?? 0
+  stats.reasoningTokens += entry.reasoningTokens ?? 0
+  if (countToday) {
+    stats.todayInputTokens += entry.inputTokens ?? 0
+    stats.todayOutputTokens += entry.outputTokens ?? 0
+    stats.todayReasoningTokens += entry.reasoningTokens ?? 0
+  }
+  if (typeof entry.ttftMs === 'number' && Number.isFinite(entry.ttftMs)) {
+    stats.ttftSum += entry.ttftMs
+    stats.ttftCount += 1
+  }
+  if (typeof entry.tps === 'number' && Number.isFinite(entry.tps)) {
+    stats.tpsSum += entry.tps
+    stats.tpsCount += 1
+  }
+  if (countToday) stats.today += 1
+
+  const modelKey = `${entry.agentId}\u0000${entry.model}`
+  const model = stats.byModel[modelKey] ?? {
+    agentId: entry.agentId,
+    model: entry.model,
+    calls: 0,
+    failed: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    ttftSum: 0,
+    ttftCount: 0,
+    tpsSum: 0,
+    tpsCount: 0,
+  }
+  model.calls += 1
+  if (!entry.ok) model.failed += 1
+  model.inputTokens += entry.inputTokens ?? 0
+  model.outputTokens += entry.outputTokens ?? 0
+  if (typeof entry.ttftMs === 'number' && Number.isFinite(entry.ttftMs)) {
+    model.ttftSum += entry.ttftMs
+    model.ttftCount += 1
+  }
+  if (typeof entry.tps === 'number' && Number.isFinite(entry.tps)) {
+    model.tpsSum += entry.tps
+    model.tpsCount += 1
+  }
+  stats.byModel[modelKey] = model
+
+  const agent = stats.byAgent[entry.agentId] ?? {
+    agentId: entry.agentId,
+    agentName: entry.agentName,
+    calls: 0,
+    failed: 0,
+    models: [],
+  }
+  agent.agentName = entry.agentName
+  agent.calls += 1
+  if (!entry.ok) agent.failed += 1
+  if (!agent.models.includes(entry.model)) agent.models.push(entry.model)
+  stats.byAgent[entry.agentId] = agent
 }
 
 /**
  * 请求日志：内存环形缓冲 + JSONL 追加落盘。
  *
- * 内存里保存最近 `maxEntries` 条（新的在前），查询与汇总都走内存；
- * 磁盘只是为了让重启后还能看到昨天的记录。
+ * 内存里保存最近 `maxEntries` 条（新的在前），供「日志」页分页查看；
+ * 但**总览统计不读这个缓冲**，而是走独立的 `stats` 聚合文件 —— 否则日志
+ * 一滚动，调用次数就会在 2000 封顶。磁盘上的 JSONL 只是明细，统计文件
+ * 才是「从安装到现在」的计数来源。
  */
 export class RequestLog {
   private readonly file: JsonlLog
+  private readonly statsPath: string
   private readonly maxEntries: number
   private readonly log: Logger | undefined
   /** 新的在前。 */
   private entries: RequestLogEntry[] = []
+  /** 与 entries 分离的全量统计；跨重启保留。 */
+  private stats: RequestStats
 
   constructor(path: string, options: { maxEntries?: number; log?: Logger } = {}) {
     this.maxEntries = Math.max(50, Math.floor(options.maxEntries ?? 2000))
     this.log = options.log
+    this.statsPath = `${path}.stats.json`
     // 磁盘上限比内存略大，滚动时不至于把内存里还在显示的记录也删掉。
     this.file = new JsonlLog(path, Math.floor(this.maxEntries * 1.5), options.log)
+    this.stats = emptyStats(dayKey(Date.now()))
     this.load()
   }
 
-  /** 从磁盘恢复最近若干条（新的在前）。 */
+  /** 从磁盘恢复最近若干条明细；统计文件缺失时用明细做一次性回填。 */
   private load(): void {
     const rows = this.file.tail(this.maxEntries) as RequestLogEntry[]
     this.entries = rows
       .filter((row) => row !== null && typeof row === 'object' && typeof (row as RequestLogEntry).ts === 'number')
       .reverse()
     if (this.entries.length > 0) this.log?.debug(`请求日志已载入 ${this.entries.length} 条`)
+
+    const saved = readJsonSafe<RequestStats | null>(this.statsPath, null, this.log)
+    if (
+      saved !== null
+      && typeof saved === 'object'
+      && saved.version === 1
+      && typeof saved.total === 'number'
+      && saved.byModel !== null
+      && typeof saved.byModel === 'object'
+      && saved.byAgent !== null
+      && typeof saved.byAgent === 'object'
+    ) {
+      this.stats = {
+        ...saved,
+        todayInputTokens: typeof saved.todayInputTokens === 'number' ? saved.todayInputTokens : 0,
+        todayOutputTokens: typeof saved.todayOutputTokens === 'number' ? saved.todayOutputTokens : 0,
+        todayReasoningTokens: typeof saved.todayReasoningTokens === 'number' ? saved.todayReasoningTokens : 0,
+      }
+      return
+    }
+
+    // 升级前没有 stats 文件：只能用还留在明细里的记录回填。旧数据超过
+    // maxEntries 的部分已经不在磁盘上，无法凭空恢复，但至少不会从 0 开始。
+    this.stats = emptyStats(dayKey(Date.now()))
+    for (const entry of [...this.entries].reverse()) {
+      applyStatsEntry(this.stats, entry, dayKey(entry.ts) === this.stats.todayKey)
+    }
+    if (this.stats.total > 0) this.persistStats()
+  }
+
+  /** 写统计文件；失败只记日志，不能让一次请求因为统计落盘失败而失败。 */
+  private persistStats(): void {
+    try {
+      writeJsonAtomic(this.statsPath, this.stats)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.log?.warn(`请求统计写入失败：${this.statsPath}`, message)
+    }
   }
 
   /** 记一条。返回落库后的记录（补齐 ts）。 */
@@ -211,6 +405,19 @@ export class RequestLog {
     this.entries.unshift(entry)
     if (this.entries.length > this.maxEntries) this.entries.length = this.maxEntries
     this.file.append(entry)
+
+    // 全量统计单独累加；先判断日期，跨天时从 0 重新计「今天」。
+    const todayKey = dayKey(Date.now())
+    if (dayKey(entry.ts) === todayKey) {
+      if (this.stats.todayKey !== todayKey) {
+        this.stats.todayKey = todayKey
+        this.stats.today = 0
+      }
+      applyStatsEntry(this.stats, entry, true)
+    } else {
+      applyStatsEntry(this.stats, entry, false)
+    }
+    this.persistStats()
     return entry
   }
 
@@ -221,100 +428,54 @@ export class RequestLog {
     return { total: this.entries.length, entries: this.entries.slice(offset, offset + limit) }
   }
 
-  /** 清空（内存 + 磁盘）。 */
+  /** 清空（内存 + 明细磁盘 + 全量统计）。 */
   clear(): void {
     this.entries = []
     this.file.clear()
+    this.stats = emptyStats(dayKey(Date.now()))
+    this.persistStats()
   }
 
-  /** 汇总。 */
+  /** 汇总。总数/成功失败/token 与模型/平台维度来自全量统计；`last` 来自明细。 */
   summary(now = Date.now()): RequestSummary {
-    const today = dayKey(now)
-    let ok = 0
-    let failed = 0
-    let inputTokens = 0
-    let outputTokens = 0
-    let reasoningTokens = 0
-    let todayCount = 0
-    const ttfts: number[] = []
-    const tpss: number[] = []
-    const models = new Map<string, RequestSummary['byModel'][number]>()
-    /** 每个模型的 ttft / tps 样本，边遍历边收集（避免再扫一遍全表）。 */
-    const samples = new Map<string, { ttft: number[]; tps: number[] }>()
-    const agents = new Map<string, { agentId: string; agentName: string; calls: number; failed: number; models: Set<string> }>()
-
-    for (const entry of this.entries) {
-      if (dayKey(entry.ts) === today) todayCount += 1
-      if (entry.ok) ok += 1
-      else failed += 1
-      inputTokens += entry.inputTokens ?? 0
-      outputTokens += entry.outputTokens ?? 0
-      reasoningTokens += entry.reasoningTokens ?? 0
-      if (typeof entry.ttftMs === 'number') ttfts.push(entry.ttftMs)
-      if (typeof entry.tps === 'number') tpss.push(entry.tps)
-
-      const modelKey = `${entry.agentId}\u0000${entry.model}`
-      const modelRow = models.get(modelKey) ?? {
-        agentId: entry.agentId,
-        model: entry.model,
-        calls: 0,
-        failed: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        ttftMs: null,
-        tps: null,
-      }
-      modelRow.calls += 1
-      if (!entry.ok) modelRow.failed += 1
-      modelRow.inputTokens += entry.inputTokens ?? 0
-      modelRow.outputTokens += entry.outputTokens ?? 0
-      models.set(modelKey, modelRow)
-
-      const bucket = samples.get(modelKey) ?? { ttft: [], tps: [] }
-      if (typeof entry.ttftMs === 'number') bucket.ttft.push(entry.ttftMs)
-      if (typeof entry.tps === 'number') bucket.tps.push(entry.tps)
-      samples.set(modelKey, bucket)
-
-      const agentRow = agents.get(entry.agentId) ?? {
-        agentId: entry.agentId,
-        agentName: entry.agentName,
-        calls: 0,
-        failed: 0,
-        models: new Set<string>(),
-      }
-      agentRow.calls += 1
-      if (!entry.ok) agentRow.failed += 1
-      agentRow.models.add(entry.model)
-      agents.set(entry.agentId, agentRow)
-    }
-
-    // 每个模型的均值单独算（不能用全局均值糊过去）
-    for (const [key, row] of models) {
-      const bucket = samples.get(key)
-      row.ttftMs = bucket === undefined ? null : mean(bucket.ttft)
-      row.tps = bucket === undefined ? null : mean(bucket.tps)
-    }
+    const isToday = this.stats.todayKey === dayKey(now)
+    const today = isToday ? this.stats.today : 0
+    const todayInputTokens = isToday ? this.stats.todayInputTokens : 0
+    const todayOutputTokens = isToday ? this.stats.todayOutputTokens : 0
+    const todayReasoningTokens = isToday ? this.stats.todayReasoningTokens : 0
+    const byModel = Object.values(this.stats.byModel).map((row) => ({
+      agentId: row.agentId,
+      model: row.model,
+      calls: row.calls,
+      failed: row.failed,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      ttftMs: meanOf(row.ttftSum, row.ttftCount),
+      tps: meanOf(row.tpsSum, row.tpsCount),
+    })).sort((left, right) => right.calls - left.calls)
+    const byAgent = Object.values(this.stats.byAgent).map((row) => ({
+      agentId: row.agentId,
+      agentName: row.agentName,
+      calls: row.calls,
+      failed: row.failed,
+      models: row.models.length,
+    })).sort((left, right) => right.calls - left.calls)
 
     return {
-      total: this.entries.length,
-      today: todayCount,
-      ok,
-      failed,
-      inputTokens,
-      outputTokens,
-      reasoningTokens,
-      avgTtftMs: mean(ttfts),
-      avgTps: mean(tpss),
-      byModel: [...models.values()].sort((left, right) => right.calls - left.calls),
-      byAgent: [...agents.values()]
-        .map((row) => ({
-          agentId: row.agentId,
-          agentName: row.agentName,
-          calls: row.calls,
-          failed: row.failed,
-          models: row.models.size,
-        }))
-        .sort((left, right) => right.calls - left.calls),
+      total: this.stats.total,
+      today,
+      ok: this.stats.ok,
+      failed: this.stats.failed,
+      inputTokens: this.stats.inputTokens,
+      outputTokens: this.stats.outputTokens,
+      reasoningTokens: this.stats.reasoningTokens,
+      todayInputTokens,
+      todayOutputTokens,
+      todayReasoningTokens,
+      avgTtftMs: meanOf(this.stats.ttftSum, this.stats.ttftCount),
+      avgTps: meanOf(this.stats.tpsSum, this.stats.tpsCount),
+      byModel,
+      byAgent,
       last: this.entries[0] ?? null,
     }
   }

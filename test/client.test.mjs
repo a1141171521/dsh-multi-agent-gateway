@@ -2669,6 +2669,54 @@ test('第三方推荐：总览 hero 下方常驻细条 + 设置关于固定入�
   settings.panel.dispose()
 })
 
+test('总览：今日输出 token 读 todayOutputTokens，不拿累计 token 冒充当天', () => {
+  const { panel } = dashboardWith({ page: 'overview' })
+  const projection = panel.projection()
+  const html = client.DashboardHTML({
+    ...projection,
+    summary: {
+      status: 'ready',
+      data: {
+        total: 5000,
+        today: 12,
+        ok: 11,
+        failed: 1,
+        todayOutputTokens: 12345,
+        outputTokens: 999999,
+      },
+      error: null,
+    },
+  })
+  assert.ok(html.includes('<b>12K</b><span>今日输出 token</span>'), '今日输出 token 必须读当天字段')
+  assert.ok(!html.includes('<b>1.0M</b><span>今日输出 token</span>'), '不能拿累计 token 冒充今日 token')
+  panel.dispose()
+})
+
+test('请求日志：明细只保留最近 2000 条时，页脚要显示累计调用次数', () => {
+  const { panel } = dashboardWith({ page: 'logs' })
+  const projection = panel.projection()
+  const html = client.DashboardHTML({
+    ...projection,
+    shell: { ...projection.shell, page: 'logs' },
+    log: {
+      status: 'ready',
+      entries: [],
+      total: 2000,
+      page: 1,
+      pageSize: 20,
+      error: null,
+    },
+    summary: {
+      status: 'ready',
+      data: { total: 2500 },
+      error: null,
+    },
+  })
+  assert.ok(html.includes('日志仅保留最近 2000 条'), '日志页要说明明细保留上限')
+  assert.ok(html.includes('累计调用 2500 次'), '累计调用次数要来自全量统计，而不是日志条数')
+  panel.dispose()
+})
+
 // ───────── 请求日志「账号 / 结果」两格的三态与分类（2026-10-27） ─────────
 //
 // 用户拿着一张日志截图问「是不是授权过期了」。那张图里 11 行失败，账号列

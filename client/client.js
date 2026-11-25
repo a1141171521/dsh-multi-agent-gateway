@@ -2239,7 +2239,7 @@ window.__ModuleLoader__.load({
         + `<div class="mag-kpis">`
         + kpi(exposed, '进选择器的模型')
         + kpi(today, '今日请求')
-        + kpi(tokenText(summary?.outputTokens ?? 0), '今日输出 token')
+        + kpi(tokenText(summary?.todayOutputTokens ?? 0), '今日输出 token')
         + kpi(failRate, '失败率', failed > 0)
         + kpi(summary?.avgTtftMs == null ? '—' : `${Math.round(summary.avgTtftMs)} ms`, '平均首字')
         + kpi(summary?.avgTps == null ? '—' : `${Math.round(summary.avgTps)}`, '平均速度')
@@ -2745,6 +2745,9 @@ window.__ModuleLoader__.load({
       const log = state.log ?? {}
       const entries = Array.isArray(log.entries) ? log.entries : []
       const total = typeof log.total === 'number' ? log.total : 0
+      const allTime = state.summary?.status === 'ready' && typeof state.summary.data?.total === 'number'
+        ? state.summary.data.total
+        : null
       const page = log.page ?? 1
       const pageSize = log.pageSize ?? 20
       const pages = Math.max(1, Math.ceil(total / pageSize))
@@ -2782,7 +2785,8 @@ window.__ModuleLoader__.load({
               + `<td class="num">${tokenText(entry.outputTokens ?? 0)}</td>`
               + `<td>${tag(multiplierTag(entry.multiplier, entry.free))}</td></tr>`).join(''))
         + `</tbody></table></div>`
-        + `<div class="mag-row mag-pager"><span class="mag-hint">显示 ${entries.length} / 共 ${total} 条</span>`
+        + `<div class="mag-row mag-pager"><span class="mag-hint">显示 ${entries.length} / 共 ${total} 条`
+        + `${allTime !== null && allTime > total ? `（日志仅保留最近 ${total} 条；累计调用 ${allTime} 次）` : ''}</span>`
         + `<span class="mag-spacer"></span>`
         + `<button class="mag-btn mag-btn-ghost mag-btn-sm" data-act="log-page" data-page="${page - 1}"${page <= 1 ? ' disabled' : ''}>‹</button>`
         + `<span class="mag-hint">第 ${page} / ${pages} 页</span>`
