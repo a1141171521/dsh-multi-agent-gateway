@@ -26,6 +26,15 @@
 
 > 一句话：**能白拿的 token，一个都别浪费；拿不到的时候，我们自己写适配器。**
 
+## 🔗 推荐中转站
+
+> **摘星AI 中转站**：[https://zx.bigmodel.tech/](https://zx.bigmodel.tech/)
+>
+> Claude / GPT / Gemini / Grok 一个 Key 接入，兼容 OpenAI / Anthropic 接口。
+> 适合需要补充国外模型、或统一 Key 管理多模型调用的场景。
+
+这是第三方服务，与 Free Token 插件没有隶属关系；价格、可用模型和售后以站点页面为准，按需选择。
+
 
 ## 界面：五页 + 浏览器登录
 
