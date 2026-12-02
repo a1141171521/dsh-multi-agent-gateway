@@ -94,6 +94,7 @@ import {
   accountLabelOf,
   buildCredentials,
   decorateLoginUrl,
+  jwtExpiresAtMs,
   parseAccountPayload,
   parseTokenPayload,
   responseCode,
@@ -102,12 +103,15 @@ import {
 } from '../vendor/buddy/buddy-login.js'
 import type { LoginPollResult, LoginStartResult } from '../core/login.js'
 import type {
+  AccountCredentials,
   AccountRecord,
   AdapterContext,
   AgentCapabilities,
   ChatRequest,
   CheckInResult,
   ErrorKind,
+  HttpInit,
+  HttpResult,
   ModelMeta,
   QuotaSnapshot,
   StreamEvent,
@@ -371,8 +375,7 @@ const FALLBACK_MODELS: Record<
 > = {
   workbuddy: [
     { id: 'hy4-preview', name: 'Hy4 preview', contextWindow: 1_000_000, images: true, efforts: ['high'], defaultEffort: 'high' },
-    { id: 'hy3', name: 'Hy3', contextWindow: 192_000, images: true },
-    { id: 'hy3-x', name: 'Hy3', contextWindow: 192_000, images: true },
+    // hy3 / hy3-x 已不在当前国内个人目录，旧静态项会分别触发 11158 / 11102。
     { id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', contextWindow: 1_000_000, images: true },
     { id: 'deepseek-v4-pro', name: 'Deepseek-V4-Pro', contextWindow: 1_000_000, images: true },
     { id: 'deepseek-v4-flash', name: 'Deepseek-V4-Flash', contextWindow: 1_000_000, images: true },
@@ -413,6 +416,17 @@ function firstNonEmpty(...values: unknown[]): string | undefined {
     if (typeof value === 'string' && value !== '') return value
   }
   return undefined
+}
+
+/** 账号身份只在 UID 存在时附带企业域；兼容登录落盘的 uid 与手工字段。 */
+export function buddyIdentityHeaders(record: AccountRecord): Record<string, string> {
+  const userId = firstNonEmpty(record.credentials.user_id, record.credentials.userId, record.credentials.uid)
+  if (userId === undefined) return {}
+  const enterpriseId = firstNonEmpty(record.credentials.enterprise_id, record.credentials.enterpriseId)
+  return {
+    'x-user-id': userId,
+    ...(enterpriseId === undefined ? {} : { 'x-enterprise-id': enterpriseId, 'x-tenant-id': enterpriseId }),
+  }
 }
 
 /** 按模型族挑 UA。 */
@@ -848,6 +862,9 @@ export class BuddyAdapter extends BaseAdapter {
   private readonly product: BuddyProduct
   /** 上一次 `getModelMetaList()` 是不是用的内置表（见 `modelListSource()`）。 */
   private modelListFromFallback = false
+  /** refresh token 会轮换：同账号并发只允许一次刷新。 */
+  private readonly refreshInflight = new Map<string, Promise<boolean>>()
+  private readonly refreshFailures = new Map<string, { token: string; refreshToken: string; at: number }>()
   /**
    * 从真实计费回执学到的「该模型此刻是不是免费」。
    *
@@ -1136,6 +1153,110 @@ export class BuddyAdapter extends BaseAdapter {
     return typeof token === 'string' ? token : ''
   }
 
+  /** 当前账号是否具有可用的自动续期路径。 */
+  canRefreshCredentials(record: AccountRecord): boolean {
+    return this.tokenOf(record) !== '' && firstNonEmpty(record.credentials.refreshToken) !== undefined
+  }
+
+  /** 临期五分钟内刷新；未知有效期时只在真实鉴权失败后刷新一次。 */
+  private async ensureFreshCredential(
+    record: AccountRecord,
+    ctx: AdapterContext,
+    rejectedToken?: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (signal?.aborted || !this.canRefreshCredentials(record)) return false
+    const token = this.tokenOf(record)
+    // 已有另一个请求完成续期：直接复用它，别再次消费轮换前的 refresh token。
+    if (rejectedToken !== undefined && token !== rejectedToken) return true
+    const pending = this.refreshInflight.get(record.id)
+    if (pending !== undefined) return pending
+    const refreshToken = record.credentials.refreshToken as string
+    const explicitExpiry = record.credentials.expiresAt
+    const expiresAt = typeof explicitExpiry === 'number' && Number.isFinite(explicitExpiry) && explicitExpiry > 0
+      ? explicitExpiry : jwtExpiresAtMs(token)
+    if (rejectedToken === undefined && (expiresAt === undefined || expiresAt - ctx.now() > 5 * 60_000)) return false
+    const failed = this.refreshFailures.get(record.id)
+    if (failed?.token === token && failed.refreshToken === refreshToken && ctx.now() - failed.at < 60_000) return false
+
+    const job = (async (): Promise<boolean> => {
+      try {
+        const result = await ctx.http(`${this.baseUrl(ctx)}/v2/plugin/auth/token/refresh`, {
+          method: 'POST',
+          headers: {
+            ...this.creditsHeaders(record),
+            'x-refresh-token': refreshToken,
+            'x-auth-refresh-source': 'workbuddy',
+          },
+          timeoutMs: Math.min(ctx.config.requestTimeoutMs || 30_000, 30_000),
+          ...(signal === undefined ? {} : { signal }),
+        })
+        if (!result.ok || !taskCodeIs(result.body, 0)) {
+          throw new Error(`HTTP ${result.status}，code=${String(taskBusinessCode(result.body) ?? 'missing')}`)
+        }
+        const data = responseData(result.body)
+        const refreshed = parseTokenPayload(data, ctx.now())
+        if (refreshed.accessToken === '') throw new Error('续期响应缺少 accessToken')
+        // 用户可能在网络往返期间更换了凭证，旧请求的结果不覆盖新登录。
+        if (this.tokenOf(record) !== token || record.credentials.refreshToken !== refreshToken) return this.tokenOf(record) !== ''
+        const patch: AccountCredentials = {
+          token: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken || refreshToken,
+          // 新响应未声明有效期时清掉旧期限，后续走鉴权失败触发刷新。
+          expiresAt: refreshed.expiresAt ?? jwtExpiresAtMs(refreshed.accessToken),
+          ...(typeof data?.domain === 'string' && data.domain !== '' ? { domain: data.domain } : {}),
+        }
+        record.credentials = { ...record.credentials, ...patch }
+        try {
+          ctx.onCredentialsRefreshed?.(record.id, patch)
+        } catch {
+          ctx.log.error(`账号 ${record.id} 的续期结果落盘失败，请检查账号目录写权限`)
+        }
+        this.refreshFailures.delete(record.id)
+        ctx.log.info(`账号 ${record.id} 的 WorkBuddy 登录态已自动续期`)
+        return true
+      } catch {
+        this.refreshFailures.set(record.id, { token, refreshToken, at: ctx.now() })
+        ctx.log.warn(`账号 ${record.id} 的 WorkBuddy 续期失败，本轮使用旧凭证；60 秒内不重复刷新`)
+        return false
+      }
+    })()
+    this.refreshInflight.set(record.id, job)
+    try { return await job } finally { if (this.refreshInflight.get(record.id) === job) this.refreshInflight.delete(record.id) }
+  }
+
+  /** 原始 Response 路径：目录与 SSE 均在真实鉴权失败后至多重发一次。 */
+  private async authenticatedFetch(
+    record: AccountRecord, ctx: AdapterContext, url: string, init: RequestInit,
+  ): Promise<Response> {
+    await this.ensureFreshCredential(record, ctx, undefined, init.signal ?? undefined)
+    const send = ctx.fetch ?? fetch
+    const token = this.tokenOf(record)
+    const headers = new Headers(init.headers)
+    headers.set('authorization', `Bearer ${token}`)
+    const response = await send(url, { ...init, headers: Object.fromEntries(headers) })
+    if ((response.status !== 401 && response.status !== 403) || !this.canRefreshCredentials(record)) return response
+    const body: unknown = await response.clone().json().catch(() => null)
+    if (this.detectError(response.status, body, response.headers) !== 'auth') return response
+    if (!await this.ensureFreshCredential(record, ctx, token, init.signal ?? undefined)) return response
+    await response.body?.cancel().catch(() => {})
+    headers.set('authorization', `Bearer ${this.tokenOf(record)}`)
+    return send(url, { ...init, headers: Object.fromEntries(headers) })
+  }
+
+  /** JSON 业务接口沿用 ctx.http 的超时与分类，且保留请求体/取消信号。 */
+  private async authenticatedHttp(
+    record: AccountRecord, ctx: AdapterContext, url: string, init: HttpInit,
+  ): Promise<HttpResult> {
+    await this.ensureFreshCredential(record, ctx, undefined, init.signal)
+    const token = this.tokenOf(record)
+    const headers = { ...init.headers, authorization: `Bearer ${token}` }
+    const result = await ctx.http(url, { ...init, headers })
+    const kind = this.detectError(result.status, result.body, result.headers)
+    if (kind !== 'auth' || !await this.ensureFreshCredential(record, ctx, token, init.signal)) return result
+    return ctx.http(url, { ...init, headers: { ...headers, authorization: `Bearer ${this.tokenOf(record)}` } })
+  }
+
   /**
    * 签到/余额这类**业务接口**的头族。
    *
@@ -1187,19 +1308,7 @@ export class BuddyAdapter extends BaseAdapter {
       'x-product-code': this.product.productCode,
       'user-agent': this.product.userAgent,
     }
-    // 账号/企业标识可选（没有就不发）—— 参考实现同样只在这两个字段非空时才带上：
-    // 空串头发出去会被网关当成「有值但为空」，反而坏事。
-    // ⚠️ 两种命名都认：参考实现用 snake_case（`user_id` / `enterprise_id`），
-    //    而本插件其他适配器的习惯是短名（如 Qoder 的 `uid`）。手工粘贴凭据的用户
-    //    可能写成任一种，认两种不会错，只认一种会静默少发头。
-    const userId = firstNonEmpty(record.credentials.user_id, record.credentials.userId)
-    if (userId !== undefined) headers['x-user-id'] = userId
-    const enterpriseId = firstNonEmpty(record.credentials.enterprise_id, record.credentials.enterpriseId)
-    if (enterpriseId !== undefined) {
-      headers['x-enterprise-id'] = enterpriseId
-      headers['x-tenant-id'] = enterpriseId
-    }
-    return headers
+    return { ...headers, ...buddyIdentityHeaders(record) }
   }
 
   /**
@@ -1210,37 +1319,32 @@ export class BuddyAdapter extends BaseAdapter {
    * （报障原话：「还没登录账号就拉取到了模型，但是倍率是未知」）。
    */
   async getModelMetaList(record: AccountRecord, ctx: AdapterContext): Promise<ModelMeta[]> {
+    this.modelListFromFallback = true
     const token = this.tokenOf(record)
     if (token === '') return []
     const url = `${this.baseUrl(ctx)}/v3/config`
     let parsed: ModelMeta[] = []
-    this.modelListFromFallback = false
     try {
-      const send = ctx.fetch ?? fetch
-      const response = await send(url, {
+      const response = await this.authenticatedFetch(record, ctx, url, {
         method: 'GET',
-        headers: buddyHeaders(this.product, token, ''),
+        headers: { ...buddyHeaders(this.product, token, ''), ...buddyIdentityHeaders(record) },
+        signal: AbortSignal.timeout(ctx.config.requestTimeoutMs || 30_000),
       })
-      if (response.ok) {
-        const body: unknown = await response.json()
-        parsed = this.applyBillingFacts(parseModelsFromConfig(body), ctx)
-        // 顺手把「每个模型声明了什么档位」缓存起来 —— 请求侧要用它决定发不发
-        // `reasoning_effort`（发模型没声明过的值会 400）。
-        // 见 `effortsOf()` 的说明：拿不到缓存时**放行**而不是拦下。
-        this.cacheReasoning(ctx, body)
+      const body: unknown = await response.json().catch(() => null)
+      const code = taskBusinessCode(body)
+      if (!response.ok || (code !== undefined && !taskCodeIs(body, 0))) {
+        ctx.log.warn(`/v3/config 返回 HTTP ${response.status}，code=${String(code ?? 'missing')}，回退内置模型表`)
       } else {
-        this.modelListFromFallback = true
-        ctx.log.warn(
-          `/v3/config 返回 ${response.status}，回退内置模型表`,
-          '本次模型能力（思考档位 / 上下文）可能不完整，界面上的档位选择会受影响',
-        )
+        parsed = this.applyBillingFacts(parseModelsFromConfig(body), ctx)
+        if (parsed.length === 0) {
+          ctx.log.warn('/v3/config 返回空目录，回退内置模型表；保留原有目录与能力缓存')
+        } else {
+          this.modelListFromFallback = false
+          this.cacheReasoning(ctx, body)
+        }
       }
-    } catch (error) {
-      this.modelListFromFallback = true
-      ctx.log.warn(
-        `/v3/config 拉取失败，回退内置模型表：${error instanceof Error ? error.message : String(error)}`,
-        '本次模型能力（思考档位 / 上下文）可能不完整，界面上的档位选择会受影响',
-      )
+    } catch {
+      ctx.log.warn('/v3/config 拉取失败，回退内置模型表；保留原有目录与能力缓存')
     }
 
     const source =
@@ -1268,7 +1372,7 @@ export class BuddyAdapter extends BaseAdapter {
    * 上一次 `getModelMetaList()` 的数据来源。
    *
    * `'fallback'` = 内置表（目录没拉到）。运行时据此**不要**拿它覆盖落盘缓存：
-   * 一份缺 reasoning 的 11 条表盖掉 21 条真实目录，会把「偶发网络失败」变成
+   * 一份能力不完整的内置表盖掉真实目录，会把「偶发网络失败」变成
    * 「档位永久丢失」，直到下次成功拉取为止。
    */
   modelListSource(): 'live' | 'fallback' {
@@ -1314,7 +1418,7 @@ export class BuddyAdapter extends BaseAdapter {
 
     // ② 状态预检。拿不到状态（status === null）**不判定**，继续尝试领取 ——
     //    「不知道」不等于「不能领」，交给领取接口以响应体 code 定夺。
-    const statusResult = await ctx.http(`${base}${CHECKIN_ACTIVITY_STATUS_PATH}`, {
+    const statusResult = await this.authenticatedHttp(record, ctx, `${base}${CHECKIN_ACTIVITY_STATUS_PATH}`, {
       method: 'POST',
       headers,
       body: '{}',
@@ -1385,7 +1489,7 @@ export class BuddyAdapter extends BaseAdapter {
     }
 
     // ③ 领取。
-    const claimResult = await ctx.http(`${base}${DAILY_CHECKIN_PATH}`, {
+    const claimResult = await this.authenticatedHttp(record, ctx, `${base}${DAILY_CHECKIN_PATH}`, {
       method: 'POST',
       headers,
       body: '{}',
@@ -1477,7 +1581,7 @@ export class BuddyAdapter extends BaseAdapter {
       return { accountId: record.id, unit: 'credits', fetchedAt: at, error: '没有 access_token，请先填凭证' }
     }
 
-    const result = await ctx.http(`${this.baseUrl(ctx)}${USER_RESOURCE_PATH}`, {
+    const result = await this.authenticatedHttp(record, ctx, `${this.baseUrl(ctx)}${USER_RESOURCE_PATH}`, {
       method: 'POST',
       headers: this.creditsHeaders(record),
       body: '{}',
@@ -1538,7 +1642,7 @@ export class BuddyAdapter extends BaseAdapter {
   async fetchAvailableTasks(record: AccountRecord, ctx: AdapterContext): Promise<TaskRecord[]> {
     if (!this.product.hasGrowthTasks) return []
     if (this.tokenOf(record) === '') return []
-    const result = await ctx.http(`${this.baseUrl(ctx)}${GROWTH_TASKS_PATH}`, {
+    const result = await this.authenticatedHttp(record, ctx, `${this.baseUrl(ctx)}${GROWTH_TASKS_PATH}`, {
       method: 'GET',
       headers: this.creditsHeaders(record),
     })
@@ -1583,7 +1687,7 @@ export class BuddyAdapter extends BaseAdapter {
       return { taskId: task.id, ok: false, kind: 'bad_request', retryable: false, message: '成长中心任务参数无效', at }
     }
     const accepting = action === 'accept'
-    const result = await ctx.http(
+    const result = await this.authenticatedHttp(record, ctx,
       accepting
         ? `${this.baseUrl(ctx)}${GROWTH_TASKS_PATH}/accept`
         : `${this.baseUrl(ctx)}${GROWTH_TASK_CLAIM_PREFIX}${encodeURIComponent(code)}/claim`,
@@ -1885,26 +1989,41 @@ export class BuddyAdapter extends BaseAdapter {
     return { status: 'ok', account: parseAccountPayload(data) }
   }
 
-  /** 校验：能拿到 `/v3/config` 200 就算凭证可用。 */
+  /** /v3/config 不校验 token；目录仅用于挑选低倍率模型，测活必须完成真实对话。 */
   async validateCredentials(
     record: AccountRecord,
     ctx: AdapterContext,
   ): Promise<{ ok: boolean; message?: string; kind?: ErrorKind }> {
-    const token = this.tokenOf(record)
-    if (token === '') return { ok: false, message: '没有 access_token，请先填凭证', kind: 'auth' }
+    if (this.tokenOf(record) === '') return { ok: false, message: '没有 access_token，请先填凭证', kind: 'auth' }
+    const signal = AbortSignal.timeout(Math.min(ctx.config.requestTimeoutMs || 30_000, 30_000))
     try {
-      const send = ctx.fetch ?? fetch
-      const response = await send(`${this.baseUrl(ctx)}/v3/config`, {
-        method: 'GET',
-        headers: buddyHeaders(this.product, token, ''),
-      })
-      if (response.ok) return { ok: true, message: '凭证可用（/v3/config 200）' }
-      if (response.status === 401 || response.status === 403) {
-        return { ok: false, message: `凭证被拒：HTTP ${response.status}`, kind: 'auth' }
+      let models: ModelMeta[] = []
+      try {
+        const response = await this.authenticatedFetch(record, ctx, `${this.baseUrl(ctx)}/v3/config`, {
+          method: 'GET',
+          headers: { ...buddyHeaders(this.product, this.tokenOf(record), ''), ...buddyIdentityHeaders(record) },
+          signal,
+        })
+        if (response.ok) models = parseModelsFromConfig(await response.json())
+      } catch { /* 配置接口失败不代表账号失效，继续用产品的保守探针。 */ }
+      const model = [...models].sort((a, b) => (a.multiplier ?? Infinity) - (b.multiplier ?? Infinity))[0]?.id
+        ?? (this.product.agentId === 'workbuddy' ? 'hy4-preview' : 'fast-model')
+      let sawResponse = false
+      for await (const event of this.requestChatStream({
+        model,
+        messages: [{ role: 'system', content: BUDDY_MINIMAL_SYSTEM }, { role: 'user', content: 'Reply OK.' }],
+        max_tokens: 1,
+      }, record, ctx, signal)) {
+        if (event.type === 'error') return { ok: false, message: event.failure.message, kind: event.failure.kind }
+        if ((event.type === 'text' || event.type === 'reasoning') && event.text.trim() !== '') sawResponse = true
+        if (event.type === 'usage' && [event.usage.inputTokens, event.usage.outputTokens, event.usage.totalTokens,
+          event.usage.cacheReadTokens, event.usage.cacheWriteTokens].some(value => typeof value === 'number' && value > 0)) sawResponse = true
       }
-      return { ok: false, message: `上游返回 HTTP ${response.status}`, kind: 'unknown' }
-    } catch (error) {
-      return { ok: false, message: `连接失败：${error instanceof Error ? error.message : String(error)}`, kind: 'network' }
+      return sawResponse
+        ? { ok: true, message: `凭证可用（最小对话验证，model=${model}）` }
+        : { ok: false, message: '对话接口未返回有效内容或用量，凭证状态待确认', kind: 'unknown' }
+    } catch {
+      return { ok: false, message: '对话验证连接失败或超时', kind: 'network' }
     }
   }
 
@@ -1969,9 +2088,6 @@ export class BuddyAdapter extends BaseAdapter {
     // 提到 try 外面只是为了让 400 分支将来能拿到同一份请求头（不重建，避免与真正发出去的漂移）。
     let requestHeaders: Record<string, string> = {}
     try {
-      const send = ctx.fetch ?? fetch
-      // id 语义按抓包对齐：conversation-id / root-request-id 按会话稳定，
-      // message-id / request-id **每次新值**（32 位十六进制，无连字符）。
       requestHeaders = buddyChatHeaders(
         this.product,
         token,
@@ -1983,7 +2099,8 @@ export class BuddyAdapter extends BaseAdapter {
         },
         firstNonEmpty(record.credentials.user_id, record.credentials.userId, record.credentials.uid),
       )
-      response = await send(url, {
+      Object.assign(requestHeaders, buddyIdentityHeaders(record))
+      response = await this.authenticatedFetch(record, ctx, url, {
         method: 'POST',
         headers: requestHeaders,
         body: JSON.stringify(body),

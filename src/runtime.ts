@@ -166,6 +166,8 @@ export class GatewayRuntime {
   private readonly modelCache = new MemoryCache()
   /** 正在进行的模型拉取（并发去重，避免 UI 连续点几次就打几次上游）。 */
   private readonly modelInflight = new Map<string, Promise<ModelMeta[]>>()
+  /** 目录专用选号提示：成功账号优先；全失败后换起点，不推进对话路由游标。 */
+  private readonly modelAccountHint = new Map<string, string>()
   /** 状态防抖写入器：健康/额度/游标变化频繁，不能每次都同步写盘。 */
   private readonly stateWriter: DebouncedWriter
   /**
@@ -305,7 +307,7 @@ export class GatewayRuntime {
       onCredentialsRefreshed: (accountId, patch) => {
         const record = this.accounts.get(accountId)
         if (record === undefined) return
-        this.accounts.setCredentials(accountId, { ...record.credentials, ...patch })
+        this.accounts.refreshCredentials(accountId, patch)
       },
     }
     this.contexts.set(agentId, ctx)
@@ -662,31 +664,40 @@ export class GatewayRuntime {
   }
 
   /**
-   * 某 Agent 的模型元数据（带缓存）。
+   * 某 Agent 的模型元数据（仅非空 live 目录进入缓存）。
    *
-   * 用**哪个账号**去拉？模型目录大多免鉴权，所以：
-   *   1. 优先用第一个参与路由的账号（能拿到「这个工作区有什么模型」）；
-   *   2. 没有账号就用一个空凭证的临时记录（公开目录照样能拉）。
-   *
-   * 拉取失败时**返回上一次缓存**（`AccountManager` 里那份），而不是空列表 ——
-   * 否则模型选择器会突然空掉，用户以为插件坏了。
+   * usable 账号先试，penalized 账号兜底，invalid / 停用账号跳过；只有真正
+   * 零账号的免账号平台才使用匿名目录。异常、空目录、内置表都继续换号，最后
+   * 依次降级到落盘真实目录、本轮非空内置表。目录请求不改对话健康结论。
    */
   async modelsOf(agentId: string, force = false): Promise<ModelMeta[]> {
     const cacheKey = `models:${agentId}`
     if (!force) {
       const cached = this.modelCache.get<ModelMeta[]>(cacheKey)
-      if (cached !== undefined) return cached
+      if (cached !== undefined && cached.length > 0) return cached
     }
     const inflight = this.modelInflight.get(cacheKey)
-    if (inflight !== undefined && !force) return inflight
+    // force 只绕过已完成的缓存，不重入同一个 adapter 的来源标志。
+    if (inflight !== undefined) return inflight
 
-    const job = (async (): Promise<ModelMeta[]> => {
+    // 延后启动，让同步返回 / 缺失 adapter 也先登记 inflight，再统一清理。
+    const job = Promise.resolve().then(async (): Promise<ModelMeta[]> => {
       const adapter = this.registry.get(agentId)
       const ctx = this.contextOf(agentId)
       if (adapter === undefined || ctx === undefined) return []
-      const account =
-        this.accounts.routable(agentId)[0] ??
-        ({
+
+      // router.candidates 会推进对话 round-robin 游标并恢复健康状态；目录只读取
+      // 同一健康判据，使用独立起点，避免刷新目录影响下一轮对话的选号或健康结论。
+      const usable: AccountRecord[] = []
+      const penalized: AccountRecord[] = []
+      const now = ctx.now()
+      for (const account of this.accounts.routable(agentId)) {
+        if (this.accounts.health(account.id).state === 'invalid') continue
+        if (this.accounts.available(account.id, now)) usable.push(account)
+        else penalized.push(account)
+      }
+      if (this.accounts.byAgent(agentId).length === 0 && adapter.capabilities.accountFree === true) {
+        usable.push({
           id: `${agentId}:anonymous`,
           agentId,
           label: '(未配置账号)',
@@ -694,54 +705,71 @@ export class GatewayRuntime {
           enabled: true,
           createdAt: 0,
           updatedAt: 0,
-        } satisfies AccountRecord)
-      try {
-        const list = await adapter.getModelMetaList(account, ctx)
-        // 内置表（目录没拉到）：优先用落盘缓存里的真实目录，**不要**拿它覆盖缓存。
-        // 真实目录带着 reasoning / 上下文声明，内置表可能缺 —— 覆盖一次就等于把
-        // 「偶发网络失败」升级成「档位声明丢失，直到下次成功拉取」（issue #4）。
-        const fromFallback = adapter.modelListSource?.() === 'fallback'
-        if (fromFallback) {
-          const cached = this.accounts.cachedModels(agentId)
-          if (cached !== undefined && cached.length > 0) {
-            this.logger.info(
-              `「${agentId}」模型目录拉取失败，改用落盘缓存：${cached.length} 个模型`,
-              `缓存时间=${new Date(this.accounts.modelsFetchedAt(agentId)).toLocaleString()}`,
-            )
-            return cached as unknown as ModelMeta[]
-          }
-        }
-        if (list.length > 0) {
-          if (fromFallback) {
-            this.logger.warn(`「${agentId}」使用内置模型表：${list.length} 个（不覆盖落盘缓存）`)
-          } else {
-            this.modelCache.set(cacheKey, list, MODELS_TTL_MS)
-            this.accounts.cacheModels(
-              agentId,
-              list as unknown[],
-              `${adapter.name} · ${account.id}`,
-            )
-            this.accounts.persistState()
-            this.logger.debug(`已更新「${agentId}」模型列表：${list.length} 个`, `来源账号=${account.id}`)
-          }
-        } else if (list.length === 0) {
-          this.logger.warn(`「${agentId}」模型列表为空（上游与缓存都没拿到）`)
-        }
-        return list
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        this.logger.error(`拉取「${agentId}」模型列表失败`, message)
-        // 回退到落盘缓存。
-        const fallback = this.accounts.cachedModels(agentId)
-        if (fallback !== undefined && fallback.length > 0) {
-          this.logger.info(`改用落盘缓存：${fallback.length} 个模型`, `缓存时间=${new Date(this.accounts.modelsFetchedAt(agentId)).toLocaleString()}`)
-          return fallback as ModelMeta[]
-        }
-        return []
-      } finally {
-        this.modelInflight.delete(cacheKey)
+        })
       }
-    })()
+      const hint = this.modelAccountHint.get(agentId)
+      const order = (pool: AccountRecord[]): AccountRecord[] => {
+        const start = pool.findIndex((account) => account.id === hint)
+        return start <= 0 ? pool : [...pool.slice(start), ...pool.slice(0, start)]
+      }
+      const firstTier = order(usable.length > 0 ? usable : penalized)
+      const candidates = [...order(usable), ...order(penalized)]
+      let builtin: ModelMeta[] | undefined
+      let builtinAccount: string | undefined
+      for (const account of candidates) {
+        try {
+          const list = await adapter.getModelMetaList(account, ctx)
+          const fromFallback = adapter.modelListSource?.() === 'fallback'
+          if (fromFallback || list.length === 0) {
+            if (fromFallback && list.length > 0 && builtin === undefined) {
+              builtin = list
+              builtinAccount = account.id
+            }
+            this.logger.warn(
+              `「${agentId}」模型目录降级，继续尝试下一账号`,
+              `来源账号=${account.id} 原因=${fromFallback ? 'adapter fallback（内置表）' : '上游目录为空'} 数量=${list.length}`,
+            )
+            continue
+          }
+          this.modelAccountHint.set(agentId, account.id)
+          this.modelCache.set(cacheKey, list, MODELS_TTL_MS)
+          this.accounts.cacheModels(agentId, list as unknown[], `${adapter.name} · ${account.id}`)
+          this.accounts.persistState()
+          this.logger.debug(`已更新「${agentId}」模型列表：${list.length} 个`, `来源账号=${account.id} 来源=live`)
+          return list
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.logger.warn(
+            `「${agentId}」模型目录请求失败，继续尝试下一账号`,
+            `来源账号=${account.id} 原因=${message}`,
+          )
+        }
+      }
+      // 一轮全部失败后换首选起点，即使对话采用 quota-first 也不会总先打同一坏号。
+      if (firstTier.length > 1) this.modelAccountHint.set(agentId, firstTier[1]!.id)
+      if (candidates.length === 0) {
+        this.logger.warn(`「${agentId}」模型目录未请求上游`, '原因=没有有效目录账号（账号停用、关闭路由、invalid 或尚未配置）')
+      }
+      const cached = this.accounts.cachedModels(agentId)
+      if (cached !== undefined && cached.length > 0) {
+        this.logger.info(
+          `「${agentId}」模型目录降级为落盘缓存：${cached.length} 个模型`,
+          `原因=所有有效账号均未返回非空 live 目录 缓存时间=${new Date(this.accounts.modelsFetchedAt(agentId)).toLocaleString()}`,
+        )
+        return cached as ModelMeta[]
+      }
+      if (builtin !== undefined) {
+        this.logger.warn(
+          `「${agentId}」使用内置模型表：${builtin.length} 个（不覆盖缓存）`,
+          `来源账号=${builtinAccount} 原因=所有有效账号均未返回非空 live 目录，且无落盘真实目录`,
+        )
+        return builtin
+      }
+      this.logger.warn(`「${agentId}」模型目录为空`, '原因=没有非空 live 目录、落盘缓存或 adapter 内置表')
+      return []
+    }).finally(() => {
+      if (this.modelInflight.get(cacheKey) === job) this.modelInflight.delete(cacheKey)
+    })
     this.modelInflight.set(cacheKey, job)
     return job
   }
@@ -1485,7 +1513,7 @@ export class GatewayRuntime {
       /** `oauth-device` = 设备码登录来的（会自动续期）；否则是手工填的 API key。 */
       authKind: credentials.authKind === 'oauth-device' ? 'oauth-device' : 'manual',
       /** 登录态是否会自动续期。 */
-      autoRefresh: hasRefresh,
+      autoRefresh: this.registry.get(record.agentId)?.canRefreshCredentials?.(record) ?? hasRefresh,
       /** 登录到的账号 / 工作区（设备码登录才有）。 */
       loginAccount: typeof credentials.account === 'string' ? credentials.account : null,
       orgId: typeof credentials.orgId === 'string' ? credentials.orgId : null,

@@ -117,7 +117,7 @@ function jwtClaim(token: string, key: string): string {
 }
 
 /** 从 JWT 的 `exp` 读绝对过期时刻（毫秒）。 */
-function jwtExpiresAtMs(token: string): number | undefined {
+export function jwtExpiresAtMs(token: string): number | undefined {
   const parts = token.split('.')
   if (parts.length < 2) return undefined
   try {

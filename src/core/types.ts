@@ -595,6 +595,8 @@ export interface AgentAdapter {
   // ── 账号 ──
   /** 取出实际用于请求的凭证（可做派生，例如 header 拼装）。 */
   getCredentials(record: AccountRecord, ctx: AdapterContext): Promise<AccountCredentials>
+  /** 适配器实现的续期路径是否适用于当前凭证；未声明时沿用既有展示逻辑。 */
+  canRefreshCredentials?(record: AccountRecord): boolean
   /** 校验凭证是否可用（「测试连接」按钮走这条）。 */
   validateCredentials(
     record: AccountRecord,
