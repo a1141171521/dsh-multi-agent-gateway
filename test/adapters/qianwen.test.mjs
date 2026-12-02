@@ -20,7 +20,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { QianwenAdapter, QIANWEN_MODELS, QIANWEN_CAMPAIGN_ID } from '../../lib/adapters/qianwen.js'
+import { QianwenAdapter, QianwenIntlAdapter, QIANWEN_MODELS, QIANWEN_CAMPAIGN_ID } from '../../lib/adapters/qianwen.js'
 
 const silent = { debug() {}, info() {}, warn() {}, error() {}, child() { return silent } }
 
@@ -49,6 +49,60 @@ const MINT_BODY = {
   expires_at_ms: Date.now() + 7_200_000,
   ttl_ms: 7_200_000,
   session_id: '00000000-0000-4000-8000-000000000000',
+}
+
+// 来源 fixture：2.3.4 桌面端 getDesktopOriginAttributionHeaders；真实账单单变量
+// 对照确认 x-mm-client-request-source=qwenwork_desktop → source=desktop。
+for (const Adapter of [QianwenAdapter, QianwenIntlAdapter]) {
+  for (const protocol of ['chat', 'responses']) {
+    test(`${new Adapter().id}：${protocol} 带桌面计量来源，每次调用使用独立轮次`, async () => {
+      const calls = []
+      let mintCalls = 0
+      const ctx = makeCtx(async (url) => {
+        assert.ok(url.endsWith('/api/desktop-sessions'))
+        mintCalls++
+        return { ok: true, status: 201, kind: 'none', headers: new Headers(), body: MINT_BODY, text: JSON.stringify(MINT_BODY) }
+      }, {
+        fetch: async (url, init) => {
+          calls.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body), signal: init.signal })
+          const sse = protocol === 'chat'
+            ? 'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n'
+            : 'data: {"type":"response.output_text.delta","delta":"OK"}\n\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1}}}\n\n'
+          return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+        },
+      })
+      const adapter = new Adapter()
+      const abort = new AbortController()
+      const payload = { model: 'pro', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 }
+      for (let index = 0; index < 2; index++) {
+        // Responses 目前没有公开目录路由；直接验证保留的出站路径，防止后续启用时漏头。
+        const stream = protocol === 'chat'
+          ? adapter.requestChatStream(payload, record({ token: JWT }), ctx, abort.signal)
+          : adapter.streamResponses(payload, { access: MINT_BODY.access_token, baseUrl: MINT_BODY.base_url }, ctx, abort.signal)
+        const events = []
+        for await (const event of stream) events.push(event)
+        assert.ok(events.some(event => event.type === 'text' && event.text === 'OK'))
+      }
+      const deviceType = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform === 'linux' ? 'linux' : 'unknown'
+      for (const call of calls) {
+        assert.equal(call.url, `${MINT_BODY.base_url}/v1/${protocol === 'chat' ? 'chat/completions' : 'responses'}`)
+        assert.equal(call.headers.get('authorization'), `Bearer ${MINT_BODY.access_token}`)
+        assert.equal(call.headers.get('content-type'), 'application/json')
+        assert.equal(call.headers.get('accept'), 'text/event-stream')
+        assert.equal(call.headers.get('x-mm-client-request-source'), 'qwenwork_desktop')
+        assert.equal(call.headers.get('x-mm-device-type'), deviceType)
+        assert.match(call.headers.get('x-mm-client-request-id'), /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
+        assert.match(call.headers.get('x-mm-client-trace-id'), /^[a-f0-9]{32}$/)
+        assert.equal(call.body.model, payload.model)
+        assert.equal(call.body.stream, true)
+        assert.equal(call.body[protocol === 'chat' ? 'max_tokens' : 'max_output_tokens'], 16)
+        assert.equal(call.signal, abort.signal)
+      }
+      assert.notEqual(calls[0].headers.get('x-mm-client-request-id'), calls[1].headers.get('x-mm-client-request-id'))
+      assert.notEqual(calls[0].headers.get('x-mm-client-trace-id'), calls[1].headers.get('x-mm-client-trace-id'))
+      assert.equal(mintCalls, protocol === 'chat' ? 1 : 0, '轮次独立不应导致已缓存 key 重签')
+    })
+  }
 }
 
 test('千问办公：模型表与客户端目录一一对齐（13 个 mode，含 price_factor 倍率）', () => {

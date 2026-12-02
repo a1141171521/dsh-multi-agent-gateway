@@ -674,6 +674,25 @@ export class QwenWorkAdapter extends BaseAdapter {
 
   // ───────────────────── 对话 ─────────────────────
 
+  /**
+   * 模型网关用 x-mm-client-request-source 标记来源，仅在换 key 时带版本头不足以标记模型调用。
+   * 来源 / 设备值来自桌面客户端 getDesktopOriginAttributionHeaders（2.3.4）；
+   * 同密钥对照请求经 /user/billings 核验：缺来源头 = web，qwenwork_desktop = desktop。
+   * request-id 是计费轮次（每次调用独立），trace-id 用于链路关联，均不复用模型 key 的缓存。
+   */
+  private modelRequestHeaders(access: string): Record<string, string> {
+    const deviceType = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform === 'linux' ? 'linux' : 'unknown'
+    return {
+      authorization: `Bearer ${access}`,
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      'x-mm-client-request-source': 'qwenwork_desktop',
+      'x-mm-device-type': deviceType,
+      'x-mm-client-request-id': crypto.randomUUID(),
+      'x-mm-client-trace-id': crypto.randomBytes(16).toString('hex'),
+    }
+  }
+
   override async *requestChatStream(
     payload: ChatRequest,
     record: AccountRecord,
@@ -730,11 +749,7 @@ export class QwenWorkAdapter extends BaseAdapter {
     try {
       response = await send(url, {
         method: 'POST',
-        headers: {
-          authorization: `Bearer ${key.access}`,
-          'content-type': 'application/json',
-          accept: 'text/event-stream',
-        },
+        headers: this.modelRequestHeaders(key.access),
         body: JSON.stringify(body),
         signal,
       })
@@ -1247,7 +1262,7 @@ export class QwenWorkAdapter extends BaseAdapter {
     try {
       response = await send(`${key.baseUrl}/v1/responses`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${key.access}`, 'content-type': 'application/json', accept: 'text/event-stream' },
+        headers: this.modelRequestHeaders(key.access),
         body: JSON.stringify(body),
         signal,
       })
