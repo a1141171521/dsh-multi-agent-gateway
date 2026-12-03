@@ -480,8 +480,8 @@ test('校验凭证：没有 token 时明确说「也没找到客户端登录态�
   const verdict = await adapter.validateCredentials(accountWith(''), ctx)
   assert.equal(verdict.ok, false)
   assert.equal(verdict.kind, 'auth')
-  assert.match(verdict.message, /token 为空/)
-  assert.match(verdict.message, /客户端的登录态/)
+  assert.match(verdict.message, /access token/)
+  assert.match(verdict.message, /client session/)
 })
 
 test('★ 校验凭证：余额接口 200 → ok，并把可用积分说出来', async () => {

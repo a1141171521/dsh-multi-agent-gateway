@@ -92,6 +92,18 @@ export const AGENT_UPSTREAM_DEFAULTS: Record<string, Record<string, string>> = {
     apiBaseUrl: 'https://qwenwork.ai',
     modelsUrl: '',
   },
+  /**
+   * OrcaTerm（Global 桌面客户端，Tauri + WebView2）。
+   *
+   * AI 助手走腾讯云 LightAI 智能体网关：`https://lightai.tencentcloud.com/assistant/*`；
+   * 登录态来自 `%APPDATA%\com.orcaterm-desktop-global.app\data.bin`。
+   * 模型 id 是 `TokenHub/<model>`，没有可拉的目录接口（cgi 的 DescribeAIModelList 返回空）。
+   */
+  orcaterm: {
+    chatBaseUrl: 'https://lightai.tencentcloud.com',
+    apiBaseUrl: 'https://orcaterm.ai',
+    modelsUrl: '',
+  },
 }
 
 /** 内置 Agent 的显示名（分组标题）。也用于「配置里没写这个 Agent」时补默认项。 */
@@ -103,6 +115,7 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
   raccoon: '商汤小浣熊',
   qianwen: '千问办公',
   'qianwen-intl': '千问办公国际版',
+  orcaterm: 'OrcaTerm',
 }
 
 /**
@@ -152,10 +165,14 @@ export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
  *   Qoder 入口、不再注册 provider、不再出现在账号页/模型选择器/说明文档里；
  *   适配器源码与单测保留在仓库内部，仅用于历史兼容，不属于对外能力。
  *
+ * - `orcaterm`：2026-11-27 接入当天隐藏。它的工具目录是服务端白名单，DSH 的工具注册不进去，
+ *   插件侧只能对话，对 Agent 循环没有用处。适配器与单测保留，恢复时从 `AGENT_ORDER` /
+ *   `AgentSchema` / `plugin.json` 三处加回。
+ *
  * 所以彻底不露出：不注册 provider、设置页不出现、模型选择器没有它的分组。
  * 将来若要恢复，再从 `DEFAULT_VISIBLE_AGENTS` 与注册表加回来。
  */
-export const RETIRED_AGENTS: readonly string[] = ['trae', 'qoder', 'qoder-cn']
+export const RETIRED_AGENTS: readonly string[] = ['trae', 'qoder', 'qoder-cn', 'orcaterm']
 
 /** 一段定时计划的 schema（签到 / 额度共用）。 */
 const ScheduleSchema = Schema.object({

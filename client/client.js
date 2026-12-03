@@ -96,7 +96,7 @@ window.__ModuleLoader__.load({
       'updateApply',
     ]
 
-    /** 七个 Agent 分组（与服务端的 registry 顺序一致）。 */
+    /** 六个 Agent 分组（与服务端的 registry 顺序一致）。 */
     // Trae 已下架（issue #9：没有实现登录，入口只会报「获取授权链接失败」），
     // 其它已下架平台也一并去掉，
     // 避免设置页还留着点了没用的页签。
@@ -1882,6 +1882,7 @@ window.__ModuleLoader__.load({
       qianwen: '千问',
       // 国际版用 QW（QwenWork），与国内版的「千问」区分。
       'qianwen-intl': 'QW',
+  orcaterm: 'OT',
     }
     /** 头像文字：优先用映射，未知平台退回名字前两个字母。 */
     function avatarOf(agent) {

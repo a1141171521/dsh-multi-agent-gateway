@@ -383,3 +383,87 @@ WorkBuddy
 
 **额度**：`GET https://qwenwork.ai/user/v2/quota` → `data.remaining`（美元余额）。
 国际版**没有**欢迎礼 / 活动任务接口，任务页为空是正常的，不是故障。
+
+## 12. OrcaTerm（已隐藏；零配置读本机登录态，只能对话）
+
+> **2026-11-27 已隐藏**：它的工具目录是服务端白名单，DSH 的工具注册不进去，插件侧只能对话，
+> 对 Agent 循环没有用处。适配器与单测保留；恢复方法 = 把 `orcaterm` 从 `RETIRED_AGENTS` 拿掉，
+> 并加回 `AGENT_ORDER` / `AgentSchema` / `plugin.json` 三处。以下内容作为调研记录保留。
+
+OrcaTerm Global 桌面客户端（Tauri + WebView2）里的「OrcaTerm Agent」走腾讯云
+LightAI 智能体网关，模型 id 形如 `TokenHub/kimi-k3`。插件直接复用它，**不需要注册 API key**。
+
+**配置方式：本机登录态（唯一方式）**
+
+1. 装好 OrcaTerm Global 并登录（Google 账号）；
+2. 插件里 OrcaTerm 标签页 → 点「登录」→ 提示「读取本机登录态」；
+3. 点「刷新登录状态」，插件读 `%APPDATA%\com.orcaterm-desktop-global.app\data.bin`
+   （明文 JSON，字段 `oauth_access_token` / `oauth_expires_at` / `userId`）；
+4. 点「测活」应返回「登录态可用（已向 LightAI 验证）」。
+
+**模型（9 个，与客户端选择器同表）**
+
+| 模型 id | 显示名 | 思考档位 | 备注 |
+|---|---|---|---|
+| `TokenHub/hy4` | Hy4 | low / high / max | **上游未加载**，选中会直接报错 |
+| `TokenHub/hy3` | Hy3 | low / high / max | 限时免费 |
+| `TokenHub/kimi-k3` | Kimi-K3 | low / high / max | 限时免费，默认档位 high |
+| `TokenHub/glm-5.3-flash` | GLM-5.3-Flash | low / high / max | 限时免费 |
+| `TokenHub/glm-5.3` | GLM-5.3 | low / high / max | 限时免费 |
+| `TokenHub/glm-5.2` | GLM-5.2 | low / high / max | 限时免费 |
+| `TokenHub/deepseek-v4.1-flash` | DeepSeek-V4.1-Flash | low / high / max | 限时免费 |
+| `TokenHub/deepseek-v4-flash` | DeepSeek-V4-Flash | low / high / max | 限时免费 |
+| `TokenHub/deepseek-v4-pro` | Deepseek-V4-Pro | low / high / max | 限时免费 |
+
+**能做什么 / 不能做什么（如实）**
+
+- ✅ 流式正文 + 思维链：上游 SSE 的 `reasoningContent` 原样转成思维链，
+  正文从模型的 JSON 动作 `{"action":"completion","taskCompletion":"…"}` 里取出。
+- ✅ 多轮：同一个 `conversationId` 上游会记历史，插件按「历史指纹」复用会话，
+  只发最后一句话；接不上才新建会话并把历史压进一条 prompt。
+- ❌ **换成我们自己的工具**：`setting.tools` 里的每一项是**按名字的引用**
+  （`{type:"system"|"mcp"|"ui", name, mcpServer?}`），工具 Schema 全在它服务端注册表里
+  （客户端常量里能看到的系统工具只有 `cloud_ai_assistant_search`、`hyaide_agent_executor`、
+  `internal_fallback`、`internal_call_a2a`、`internal_memory_query`、`internal_memory_save`、
+  `internal_load_skill`、`internal_load_skill_file`）。所以：
+
+  | 试法（2026-11-27 线上实测） | 结果 |
+  |---|---|
+  | OpenAI / Anthropic / 裸 schema / DSH 真实 `pwsh`+`read` 的 schema（× mode 0/1/2 × `orcaterm`/`lighthouse`） | 全部被无视，模型回「没有工具」 |
+  | 自造名 `{type:"system",name:"dsh_pwsh"}` | 「当前没有名为 dsh_pwsh 的可用工具」 |
+  | 自造名 `{type:"ui",name:"dsh_pwsh"}` + `uiServers` 声明 | 同上，UI 工具也不吃外部定义 |
+  | 它注册表里的名字 `{type:"system",name:"hyaide_agent_executor"}` | ✅ 模型真的发 `action:"review"`，调 `orcaterm_list_connections` / `run_sandbox_task` |
+
+- ⚠️ **它自己的工具环是通的，但我们只走通一半**：协议是「模型 → `action:"review"`+`tool` →
+  客户端回 `input.type:"review"` + `reviewAction:"approve"` + `historyMessages` → 服务端执行 →
+  结果以 `{content:[{type:"text",text}],isError}` 回到流里 → 模型继续」。这条环实测能驱动
+  （approve 后确实收到工具结果，模型也据此给出诚实的完成语），但**执行那步要它客户端的登录态**：
+  `orcaterm_list_connections` 返回 `[ORCATERM_AUTH_EXPIRED] … VERIFY_USER_FAILED`，
+  `run_sandbox_task` 返回 `{"Code":"VERIFY_USER_FAILED","Message":"JWT_INVALID_OR_EXPIRED"}`。
+  chat 用得上的同一枚 JWT，到工具链就不认。所以插件侧**仍是纯对话**。
+- ❌ 额度 / 签到 / 活动任务：客户端没有这些入口，cgi 的 `hunyuan_ai` 配额与 AI 无关
+  （连着打了十几轮仍是 0），所以额度项如实报「未开放」。
+
+**为什么客户端还在检测本机 CLI（跟模型工具不是一回事）**
+
+客户端另有一套「本地 Agent CLI 接入」，跟云端模型的工具目录无关：
+
+- 六个 provider：`claude` / `codebuddy` / `codex` / `opencode` / `kimi` / `cursor`，
+  逐个跑 `<cli> --version`（cursor 试 `cursor-agent --version` 和 `agent --version`）判断装没装；
+- 装了就把 hook 写进各自的配置：`~/.claude/settings.json`、`~/.codebuddy/settings.json`、
+  `~/.codex/hooks.json`、`~/.kimi*/config.toml`、`~/.cursor/hooks.json`、
+  `~/.config/opencode/plugins/orcaterm.js`；
+- hook 入口是 `~/.orcaterm/agent-hooks/current/orca_agent_hook.js`，事件编码成 **OSC 777**
+  写回终端，权限请求走本地 IPC 等你点批准，`claude_statusline.js` 负责状态栏。
+
+也就是说：**工具调用发生在 CLI 进程里**（它自己的模型、自己的 key、自己的工具执行），
+OrcaTerm 只是把事件画成面板、替你点批准。本机实测：`claude --version` = 2.1.296，
+`~/.claude/settings.json` 里确实装好了 `UserPromptSubmit` / `PermissionRequest` / `Stop` /
+`StopFailure` 四个 hook 和 `statusLine`。
+
+> 顺带发现一个**它自己的 bug**：写进配置的路径是乱码
+> `C:\Users\<乱码用户名>\.orcaterm\…`（中文用户名被按 UTF-8→GBK 转错），所以这台机器上
+> 这些 hook 其实跑不起来，Agent 面板不会收到事件。
+
+**token 有效期**：`oauth_expires_at` 约 2 小时。过期后插件会提示「打开 OrcaTerm 客户端重新登录一次」
+——客户端每次启动会自动续期，插件不持有 refresh token（它被加密存在客户端里）。

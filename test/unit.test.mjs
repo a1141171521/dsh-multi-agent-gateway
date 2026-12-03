@@ -1528,7 +1528,7 @@ test('端到端：把适配器的 chunk 喂进宿主装配逻辑，流式正文�
 
 // ───────────────────────── 适配器 ─────────────────────────
 
-test('注册表：内置清单包含六个平台（Trae / Qoder 已下架，千问办公国内 / 国际版已接入），且接口完整', () => {
+test('注册表：内置清单包含六个平台（Trae / Qoder / OrcaTerm 已下架，千问办公国内 / 国际版已接入），且接口完整', () => {
   const adapters = builtinAdapters()
   const registry = new AdapterRegistry()
   registry.registerAll(adapters)
@@ -2921,11 +2921,11 @@ test('buddyHeaders：五个身份头 + Bearer 一个都不能少', () => {
   assert.equal(cn['x-product'], 'CodeBuddy')
 })
 
-test('内置适配器：六个平台全部已真实现（Trae / Qoder 已下架，不再有骨架）', async () => {
+test('内置适配器：六个平台全部已真实现（Trae / Qoder / OrcaTerm 已下架，不再有骨架）', async () => {
   const { builtinAdapters } = await import('../lib/adapters/index.js')
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
-  // 2026-11-02 Trae 下架、2026-11-15 Qoder / Qoder CN 永久隐藏后，注册表里是四个平台。
+  // 2026-11-02 Trae 下架、2026-11-15 Qoder / Qoder CN 永久隐藏、2026-11-27 OrcaTerm 隐藏后，注册表里是六个平台。
   for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']) {
     assert.equal(byId.get(id)?.implemented, true, `${id} 应当已实现`)
     assert.equal(byId.get(id)?.capabilities.chat, true, `${id} 应当声明支持对话`)

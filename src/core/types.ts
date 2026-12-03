@@ -579,6 +579,19 @@ export interface Logger {
   child(scope: string): Logger
 }
 
+/** 单次目录读取选项：强制刷新也必须穿透适配器自己的缓存。 */
+export interface ModelCatalogOptions {
+  force?: boolean
+}
+
+/** 凭证有效与模型可用分别记录；省略 scope 时按凭证验证处理。 */
+export interface CredentialValidationResult {
+  ok: boolean
+  message?: string
+  kind?: ErrorKind
+  scope?: 'credentials' | 'chat'
+}
+
 /**
  * **统一 Agent 适配器接口**。
  *
@@ -601,7 +614,7 @@ export interface AgentAdapter {
   validateCredentials(
     record: AccountRecord,
     ctx: AdapterContext,
-  ): Promise<{ ok: boolean; message?: string; kind?: ErrorKind }>
+  ): Promise<CredentialValidationResult>
 
   // ── 基础每日任务 ──
   /** 每日签到。上游没有这个接口时必须返回 `supported: false`。 */
@@ -609,7 +622,7 @@ export interface AgentAdapter {
   /** 剩余积分 / 可用额度。 */
   getQuota(record: AccountRecord, ctx: AdapterContext): Promise<QuotaSnapshot>
   /** 模型元数据（含积分倍率）。 */
-  getModelMetaList(record: AccountRecord, ctx: AdapterContext): Promise<ModelMeta[]>
+  getModelMetaList(record: AccountRecord, ctx: AdapterContext, options?: ModelCatalogOptions): Promise<ModelMeta[]>
 
   /**
    * 上一次 `getModelMetaList()` 的数据来源（可选）。

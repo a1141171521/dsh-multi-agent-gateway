@@ -78,13 +78,16 @@ import { mergeHeaders } from '../core/http.js'
 import type { LoginPollResult, LoginStartResult } from '../core/login.js'
 import { iterateSse } from '../core/sse.js'
 import { BaseAdapter } from './base.js'
+import { QwenAuthError, QwenSessionRefresh } from './qwen-session.js'
 import { missingCredentialReason, permissionReason, probeFailedReason, unsupportedReason } from './messages.js'
 import type {
   AccountCredentials,
   AccountRecord,
   AdapterContext,
   ChatRequest,
+  CredentialValidationResult,
   ErrorKind,
+  ModelCatalogOptions,
   ModelMeta,
   QuotaSnapshot,
   StreamEvent,
@@ -288,6 +291,8 @@ interface QwenWorkAuth {
   loginDeviceId?: string
   oauthClientId?: string
   oauthRedirectUri?: string
+  authProtocol?: string
+  authSchemaVersion?: number
   source: 'app' | 'manual'
 }
 
@@ -296,6 +301,7 @@ interface MintedKey {
   access: string
   baseUrl: string
   expiresAt: number
+  credentialFingerprint?: string
 }
 
 function appDataDir(profile: QwenWorkProfile): string {
@@ -355,7 +361,8 @@ async function readAppAuth(profile: QwenWorkProfile): Promise<QwenWorkAuth> {
     token?: string
     refreshToken?: string
     expiresAt?: string
-    endpoints?: { apiOrigin?: string }
+    endpoints?: { apiOrigin?: string; protocol?: string }
+    schemaVersion?: number
     user?: { email?: string; pageEntitlements?: Record<string, unknown> }
     loginDeviceId?: string
     oauthClientId?: string
@@ -374,6 +381,8 @@ async function readAppAuth(profile: QwenWorkProfile): Promise<QwenWorkAuth> {
     ...(typeof parsed.loginDeviceId === 'string' ? { loginDeviceId: parsed.loginDeviceId } : {}),
     ...(typeof parsed.oauthClientId === 'string' ? { oauthClientId: parsed.oauthClientId } : {}),
     ...(typeof parsed.oauthRedirectUri === 'string' ? { oauthRedirectUri: parsed.oauthRedirectUri } : {}),
+    ...(typeof parsed.endpoints?.protocol === 'string' ? { authProtocol: parsed.endpoints.protocol } : {}),
+    ...(typeof parsed.schemaVersion === 'number' ? { authSchemaVersion: parsed.schemaVersion } : {}),
     source: 'app',
   }
 }
@@ -455,6 +464,8 @@ function localizedField(entry: Record<string, unknown>, field: 'display_name' | 
 function parseQwenCatalog(body: unknown, known: readonly QwenWorkModel[]): QwenWorkModel[] | undefined {
   const root = asRecord(body)
   if (!root) return undefined
+  if (root.success === false || root.error !== undefined && root.error !== null) return undefined
+  if (root.code !== undefined && ![0, '0', 'ok', 'OK'].includes(root.code as string | number)) return undefined
   const raw = Array.isArray(root.catalog) ? root.catalog : Array.isArray(root.qwork) ? root.qwork : undefined
   if (!raw || raw.length === 0) return undefined
   const knownById = new Map(known.map((model) => [model.id, model]))
@@ -520,6 +531,14 @@ export class QwenWorkAdapter extends BaseAdapter {
       implemented: true,
     })
     this.profile = profile
+    this.sessionRefresh = new QwenSessionRefresh(profile)
+  }
+
+  private readonly sessionRefresh: QwenSessionRefresh
+  private readonly mintInflight = new Map<string, { token: string; promise: Promise<MintedKey> }>()
+
+  canRefreshCredentials(record: AccountRecord): boolean {
+    return this.sessionRefresh.canRefresh(record.credentials)
   }
 
   /** 进程内缓存：登录态文件读得比较勤，但文件本身带 DPAPI 解封，别每次请求都 spawn。 */
@@ -528,8 +547,13 @@ export class QwenWorkAdapter extends BaseAdapter {
   /** 上次模型目录来源：`live` 才允许 runtime 覆盖持久缓存。 */
   private modelSource: 'live' | 'fallback' = 'fallback'
 
-  /** 覆盖 `BaseAdapter`：账号没填 token 时自动从本机客户端导入。 */
+  /** 显式凭证优先；本地导入与续期后的凭证只写插件账号库。 */
   override async getCredentials(record: AccountRecord, ctx?: AdapterContext): Promise<AccountCredentials> {
+    const credentials = await this.readCredentials(record, ctx)
+    return ctx ? this.sessionRefresh.ensure(record, credentials, ctx) : credentials
+  }
+
+  private async readCredentials(record: AccountRecord, ctx?: AdapterContext): Promise<AccountCredentials> {
     const manual = typeof record.credentials.token === 'string' ? record.credentials.token.trim() : ''
     if (manual !== '') {
       return {
@@ -537,16 +561,14 @@ export class QwenWorkAdapter extends BaseAdapter {
         apiOrigin: typeof record.credentials.apiOrigin === 'string' && record.credentials.apiOrigin !== ''
           ? record.credentials.apiOrigin
           : this.profile.defaultApiOrigin,
-        source: 'manual',
       }
     }
     if (ctx && this.authCache && Date.now() - this.authCache.at < 60_000) {
-      return this.toCredentials(this.authCache.value)
+      return { ...record.credentials, ...this.toCredentials(this.authCache.value) }
     }
     const auth = await readAppAuth(this.profile)
     this.authCache = { value: auth, at: Date.now() }
-    ctx?.log.debug(`已自动读取${this.profile.name}登录态`, `account=${auth.account ?? '?'}`)
-    return this.toCredentials(auth)
+    return { ...record.credentials, ...this.toCredentials(auth) }
   }
 
   private toCredentials(auth: QwenWorkAuth): AccountCredentials {
@@ -557,6 +579,10 @@ export class QwenWorkAdapter extends BaseAdapter {
       ...(auth.account !== undefined ? { account: auth.account } : {}),
       apiOrigin: auth.apiOrigin,
       ...(auth.entitlements !== undefined ? { entitlements: auth.entitlements } : {}),
+      ...(auth.oauthClientId !== undefined ? { oauthClientId: auth.oauthClientId } : {}),
+      ...(auth.oauthRedirectUri !== undefined ? { oauthRedirectUri: auth.oauthRedirectUri } : {}),
+      ...(auth.authProtocol !== undefined ? { authProtocol: auth.authProtocol } : {}),
+      ...(auth.authSchemaVersion !== undefined ? { authSchemaVersion: auth.authSchemaVersion } : {}),
       source: auth.source,
     }
   }
@@ -575,18 +601,18 @@ export class QwenWorkAdapter extends BaseAdapter {
   override async validateCredentials(
     record: AccountRecord,
     ctx: AdapterContext,
-  ): Promise<{ ok: boolean; message?: string; kind?: ErrorKind }> {
+  ): Promise<CredentialValidationResult> {
     let credentials: AccountCredentials
     try {
       credentials = await this.getCredentials(record, ctx)
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : String(error), kind: 'auth' }
+      return { ok: false, message: error instanceof Error ? error.message : String(error), kind: this.errorKindOf(error) === 'unknown' ? 'auth' : this.errorKindOf(error) }
     }
     const problem = this.credentialProblem(credentials, ctx)
     if (problem !== undefined) return { ok: false, message: problem, kind: 'auth' }
     try {
       const key = await this.mintKey(credentials, record, ctx, { force: true })
-      return { ok: true, message: `已连接（模型服务 ${new URL(key.baseUrl).host}，key 有效期至 ${new Date(key.expiresAt).toLocaleString('zh-CN')}）` }
+      return { ok: true, scope: 'credentials', message: `Session credentials verified (${new URL(key.baseUrl).host}); model access was not tested.` }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       return { ok: false, message, kind: this.errorKindOf(error) }
@@ -599,13 +625,11 @@ export class QwenWorkAdapter extends BaseAdapter {
     return `${this.profile.id}:mint:${record.id}`
   }
 
-  /**
-   * 换一个 MaaS access token。
-   *
-   * 缓存两层：`ctx.facts`（跨重启）优先，其次是本进程内的 `cache`。
-   * 401/403 时调用方传 `force: true` 重签一次 —— 服务端可能在 key 到期前
-   * 就撤销（改密码、异地登录）。
-   */
+  /** 凭证摘要隔离同账号的不同登录身份，不持久化原始登录 token 到模型缓存。 */
+  private credentialFingerprint(credentials: AccountCredentials): string {
+    return crypto.createHash('sha256').update(JSON.stringify([credentials.token, credentials.apiOrigin ?? this.profile.defaultApiOrigin])).digest('hex')
+  }
+
   private async mintKey(
     credentials: AccountCredentials,
     record: AccountRecord,
@@ -613,42 +637,49 @@ export class QwenWorkAdapter extends BaseAdapter {
     options: { force?: boolean } = {},
   ): Promise<MintedKey> {
     const key = this.factsKey(record)
-    if (options.force !== true) {
-      const cached = ctx.facts?.get<MintedKey>(key)
-      if (cached && typeof cached.access === 'string' && cached.expiresAt - MINT_REFRESH_SKEW_MS > ctx.now()) {
-        return cached
-      }
-    }
-    const apiOrigin = typeof credentials.apiOrigin === 'string' && credentials.apiOrigin !== ''
-      ? credentials.apiOrigin
-      : this.profile.defaultApiOrigin
-    const url = `${apiOrigin.replace(/\/+$/, '')}${MINT_PATH}`
-    const result = await ctx.http(url, {
-      method: 'POST',
-      headers: mergeHeaders(this.profile.clientHeaders, {
-        authorization: `Bearer ${String(credentials.token ?? '')}`,
-        'content-type': 'application/json',
-        accept: 'application/json',
-      }),
-      body: '{}',
-      timeoutMs: 15_000,
+    const fingerprint = this.credentialFingerprint(credentials)
+    const inflight = this.mintInflight.get(key)
+    if (inflight?.token === fingerprint) return inflight.promise
+    const cached = ctx.facts?.get<MintedKey>(key) ?? ctx.cache.get<MintedKey>(key)
+    if (!options.force && cached?.credentialFingerprint === fingerprint && cached.access !== '' && cached.expiresAt - MINT_REFRESH_SKEW_MS > ctx.now()) return cached
+    const job = this.issueKey(credentials, record, ctx).finally(() => {
+      if (this.mintInflight.get(key)?.promise === job) this.mintInflight.delete(key)
     })
-    if (!result.ok) {
-      throw new MintError(this.describeMintFailure(result.status, result.body, result.text), this.kindFromStatus(result.status))
-    }
+    this.mintInflight.set(key, { token: fingerprint, promise: job })
+    return job
+  }
+
+  private async issueKey(credentials: AccountCredentials, record: AccountRecord, ctx: AdapterContext): Promise<MintedKey> {
+    const apiOrigin = typeof credentials.apiOrigin === 'string' && credentials.apiOrigin !== ''
+      ? credentials.apiOrigin : this.profile.defaultApiOrigin
+    const result = await this.sessionRefresh.request(record, credentials, ctx, `${apiOrigin.replace(/\/+$/, '')}${MINT_PATH}`, {
+      method: 'POST',
+      headers: mergeHeaders(this.profile.clientHeaders, { 'content-type': 'application/json', accept: 'application/json' }),
+      body: '{}', timeoutMs: 15_000,
+    })
+    if (!result.ok) throw new MintError(this.describeMintFailure(result.status, result.body, result.text), this.detectError(result.status, result.body, result.headers))
     const body = (result.body ?? {}) as { access_token?: unknown; base_url?: unknown; expires_at_ms?: unknown; ttl_ms?: unknown }
     const access = typeof body.access_token === 'string' ? body.access_token.trim() : ''
-    if (access === '') throw new MintError('签发接口没有返回 access_token', 'server')
+    if (access === '') throw new MintError('The model key response has no access_token.', 'server')
     const ttl = typeof body.ttl_ms === 'number' && body.ttl_ms > 0 ? body.ttl_ms : 2 * 60 * 60_000
-    const expiresAt =
-      typeof body.expires_at_ms === 'number' && body.expires_at_ms > 0 ? body.expires_at_ms : ctx.now() + ttl
+    const expiresAt = typeof body.expires_at_ms === 'number' && body.expires_at_ms > 0 ? body.expires_at_ms : ctx.now() + ttl
     const baseUrl = typeof body.base_url === 'string' && body.base_url.trim() !== ''
-      ? body.base_url.trim().replace(/\/+$/, '')
-      : this.profile.defaultMaasBaseUrl
-    const minted: MintedKey = { access, baseUrl, expiresAt }
-    ctx.facts?.set(key, minted)
-    ctx.log.debug(`已签发${this.profile.name}模型 key`, `host=${new URL(baseUrl).host} ttl=${Math.round(ttl / 60_000)}min`)
+      ? body.base_url.trim().replace(/\/+$/, '') : this.profile.defaultMaasBaseUrl
+    const current = typeof record.credentials.token === 'string' && record.credentials.token !== '' ? record.credentials : credentials
+    const minted: MintedKey = { access, baseUrl, expiresAt, credentialFingerprint: this.credentialFingerprint(current) }
+    ctx.facts?.set(this.factsKey(record), minted)
+    ctx.cache.set(this.factsKey(record), minted, ttl)
     return minted
+  }
+
+  /** 只失效本请求用过的 key，迟到的 401 不覆盖另一个请求刚签的新 key。 */
+  private invalidateKey(record: AccountRecord, key: MintedKey, ctx: AdapterContext): void {
+    const id = this.factsKey(record)
+    const current = ctx.facts?.get<MintedKey>(id) ?? ctx.cache.get<MintedKey>(id)
+    if (current?.access === key.access) {
+      ctx.facts?.set(id, undefined)
+      ctx.cache.delete(id)
+    }
   }
 
   private describeMintFailure(status: number, body: unknown, text: string): string {
@@ -669,7 +700,7 @@ export class QwenWorkAdapter extends BaseAdapter {
   }
 
   private errorKindOf(error: unknown): ErrorKind {
-    return error instanceof MintError ? error.kind : 'unknown'
+    return error instanceof MintError || error instanceof QwenAuthError ? error.kind : 'unknown'
   }
 
   // ───────────────────── 对话 ─────────────────────
@@ -693,17 +724,43 @@ export class QwenWorkAdapter extends BaseAdapter {
     }
   }
 
+  private async modelFetch(
+    endpoint: string, body: Record<string, unknown>, key: MintedKey, ctx: AdapterContext, signal: AbortSignal,
+    session?: { record: AccountRecord; credentials: AccountCredentials },
+  ): Promise<Response> {
+    const send = ctx.fetch ?? fetch
+    for (let attempt = 0; ; attempt += 1) {
+      if (signal.aborted) throw new QwenAuthError('Request cancelled.', 'aborted')
+      const response = await send(`${key.baseUrl}${endpoint}`, {
+        method: 'POST', headers: this.modelRequestHeaders(key.access), body: JSON.stringify(body), signal,
+      })
+      if (response.status !== 401 || !session || signal.aborted) return response
+      // 保留明确风控结论，只有鉴权失败才重新签发。
+      const detail = await response.clone().text().catch(() => '')
+      if (this.detectError(401, detail, response.headers) !== 'auth') return response
+      this.invalidateKey(session.record, key, ctx)
+      if (attempt >= 1) return response
+      await response.body?.cancel().catch(() => {})
+      const credentials = await this.getCredentials(session.record, ctx)
+      key = await this.mintKey(credentials, session.record, ctx)
+    }
+  }
+
   override async *requestChatStream(
     payload: ChatRequest,
     record: AccountRecord,
     ctx: AdapterContext,
     signal: AbortSignal,
   ): AsyncIterable<StreamEvent> {
+    if (signal.aborted) {
+      yield { type: 'error', failure: { kind: 'aborted', message: 'Request cancelled.', at: ctx.now() } }
+      return
+    }
     let credentials: AccountCredentials
     try {
       credentials = await this.getCredentials(record, ctx)
     } catch (error) {
-      yield { type: 'error', failure: { kind: 'auth', message: error instanceof Error ? error.message : String(error), at: ctx.now() } }
+      yield { type: 'error', failure: { kind: this.errorKindOf(error) === 'unknown' ? 'auth' : this.errorKindOf(error), message: error instanceof Error ? error.message : String(error), at: ctx.now() } }
       return
     }
     const problem = this.credentialProblem(credentials, ctx)
@@ -723,7 +780,7 @@ export class QwenWorkAdapter extends BaseAdapter {
     }
 
     if ((MODEL_PROTOCOL.get(payload.model) ?? 'chat') === 'responses') {
-      yield* this.streamResponses(payload, key, ctx, signal)
+      yield* this.streamResponses(payload, key, ctx, signal, { record, credentials })
       return
     }
 
@@ -741,24 +798,20 @@ export class QwenWorkAdapter extends BaseAdapter {
     for (const field of Object.keys(body)) {
       if (body[field] === undefined) delete body[field]
     }
-    const send = ctx.fetch ?? fetch
-    const url = `${key.baseUrl}/v1/chat/completions`
-    ctx.log.debug(`→ ${this.profile.name} chat model=${payload.model}`, `messages=${payload.messages.length}`)
-
+    ctx.log.debug('Qwen model request.', `model=${payload.model} messages=${payload.messages.length}`)
     let response: Response
     try {
-      response = await send(url, {
-        method: 'POST',
-        headers: this.modelRequestHeaders(key.access),
-        body: JSON.stringify(body),
-        signal,
-      })
+      response = await this.modelFetch('/v1/chat/completions', body, key, ctx, signal, { record, credentials })
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      yield { type: 'error', failure: { kind: 'network', message: `连接上游失败：${message}`, at: ctx.now() } }
+      const kind = signal.aborted ? 'aborted' : this.errorKindOf(error)
+      yield { type: 'error', failure: { kind: kind === 'unknown' ? 'network' : kind, message: error instanceof Error ? error.message : String(error), at: ctx.now() } }
       return
     }
 
+    if (signal.aborted) {
+      yield { type: 'error', failure: { kind: 'aborted', message: 'Request cancelled.', at: ctx.now() } }
+      return
+    }
     if (!response.ok) {
       let text = ''
       try {
@@ -767,8 +820,7 @@ export class QwenWorkAdapter extends BaseAdapter {
         /* 读不到就当空 */
       }
       const kind = this.detectError(response.status, text, response.headers)
-      // 401 = 刚签的 key 被拒，重签一次再让上层重试（不在这里递归，避免无限循环）。
-      const message = kind === 'auth' ? '模型 key 被拒（401）：账号状态可能已变化，请稍后重试。' : `上游返回 HTTP ${String(response.status)}：${text.slice(0, 200)}`
+      const message = `Model request failed (HTTP ${String(response.status)}): ${text.slice(0, 200)}`
       yield { type: 'error', failure: { kind, message, status: response.status, at: ctx.now() } }
       return
     }
@@ -777,10 +829,9 @@ export class QwenWorkAdapter extends BaseAdapter {
   }
 
   override detectError(status: number, body: unknown, headers: Headers): ErrorKind {
-    void body
-    void headers
-    if (status === 401) return 'auth'
-    if (status === 403) return 'quota'
+    const classified = super.detectError(status, body, headers)
+    if (status === 401) return classified === 'risk_control' ? classified : 'auth'
+    if (status === 403) return classified === 'risk_control' ? classified : 'quota'
     if (status === 404) return 'not_found'
     if (status === 429) return 'rate_limit'
     if (status === 408) return 'network'
@@ -790,12 +841,12 @@ export class QwenWorkAdapter extends BaseAdapter {
 
   // ───────────────────── 模型目录 ─────────────────────
 
-  override async getModelMetaList(record: AccountRecord, ctx: AdapterContext): Promise<ModelMeta[]> {
+  override async getModelMetaList(record: AccountRecord, ctx: AdapterContext, options: ModelCatalogOptions = {}): Promise<ModelMeta[]> {
     this.modelSource = 'fallback'
     let models = this.profile.models
     if (this.profile.catalogPath !== undefined) {
       try {
-        const live = await this.readLiveModelCatalog(record, ctx)
+        const live = await this.readLiveModelCatalog(record, ctx, options)
         if (live !== undefined && live.length > 0) {
           models = live
           this.modelSource = 'live'
@@ -838,17 +889,17 @@ export class QwenWorkAdapter extends BaseAdapter {
    * 拉不到就抛错给 `getModelMetaList`，由调用方回退静态表；
    * **绝不把失败结果写成空目录**，否则一次网络抖动会把选择器清空。
    */
-  private async readLiveModelCatalog(record: AccountRecord, ctx: AdapterContext): Promise<QwenWorkModel[] | undefined> {
-    const cacheKey = `${this.profile.id}:model-catalog:${record.id}`
-    const cached = ctx.cache.get<QwenWorkModel[]>(cacheKey)
-    if (cached !== undefined) return cached
+  private async readLiveModelCatalog(record: AccountRecord, ctx: AdapterContext, options: ModelCatalogOptions = {}): Promise<QwenWorkModel[] | undefined> {
     const credentials = await this.getCredentials(record, ctx)
+    const cacheKey = `${this.profile.id}:model-catalog:${record.id}:${this.credentialFingerprint(credentials)}`
+    const cached = ctx.cache.get<QwenWorkModel[]>(cacheKey)
+    if (!options.force && cached !== undefined) return cached
     const token = typeof credentials.token === 'string' ? credentials.token.trim() : ''
     if (token === '') return undefined
     const origin = typeof credentials.apiOrigin === 'string' && credentials.apiOrigin !== ''
       ? credentials.apiOrigin
       : this.profile.defaultApiOrigin
-    const result = await ctx.http(`${origin.replace(/\/+$/, '')}${this.profile.catalogPath ?? ''}`, {
+    const result = await this.sessionRefresh.request(record, credentials, ctx, `${origin.replace(/\/+$/, '')}${this.profile.catalogPath ?? ''}`, {
       headers: mergeHeaders(this.profile.clientHeaders, {
         authorization: `Bearer ${token}`,
         accept: 'application/json',
@@ -881,7 +932,7 @@ export class QwenWorkAdapter extends BaseAdapter {
     const entitlements = (credentials.entitlements ?? {}) as Record<string, unknown>
     // 真机实测：国内版 GET https://qwenwork.cn/user/v2/quota、国际版 https://qwenwork.ai/user/v2/quota
     // → {code:"ok", data:{remaining, exceeded}}
-    const result = await ctx.http(`${this.profile.webOrigin}/user/v2/quota`, {
+    const result = await this.sessionRefresh.request(record, credentials, ctx, `${this.profile.webOrigin}/user/v2/quota`, {
       headers: mergeHeaders(this.profile.clientHeaders, { authorization: `Bearer ${String(credentials.token ?? '')}`, accept: 'application/json' }),
       timeoutMs: 15_000,
     })
@@ -1185,6 +1236,9 @@ export class QwenWorkAdapter extends BaseAdapter {
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         ...(account !== undefined ? { account } : {}),
         apiOrigin: this.profile.authBase,
+        oauthClientId: this.profile.clientId,
+        oauthRedirectUri: this.profile.redirectUri,
+        authProtocol: 'device-token',
         source: 'browser',
       } as AccountCredentials,
     }
@@ -1220,6 +1274,7 @@ export class QwenWorkAdapter extends BaseAdapter {
     key: MintedKey,
     ctx: AdapterContext,
     signal: AbortSignal,
+    session?: { record: AccountRecord; credentials: AccountCredentials },
   ): AsyncIterable<StreamEvent> {
     const instructions: string[] = []
     const input: Array<Record<string, unknown>> = []
@@ -1257,17 +1312,12 @@ export class QwenWorkAdapter extends BaseAdapter {
       ...(payload.temperature !== undefined ? { temperature: payload.temperature } : {}),
       ...(payload.tool_choice !== undefined ? { tool_choice: payload.tool_choice } : {}),
     }
-    const send = ctx.fetch ?? fetch
     let response: Response
     try {
-      response = await send(`${key.baseUrl}/v1/responses`, {
-        method: 'POST',
-        headers: this.modelRequestHeaders(key.access),
-        body: JSON.stringify(body),
-        signal,
-      })
+      response = await this.modelFetch('/v1/responses', body, key, ctx, signal, session)
     } catch (error) {
-      yield { type: 'error', failure: { kind: 'network', message: `连接上游失败：${error instanceof Error ? error.message : String(error)}`, at: ctx.now() } }
+      const kind = signal.aborted ? 'aborted' : this.errorKindOf(error)
+      yield { type: 'error', failure: { kind: kind === 'unknown' ? 'network' : kind, message: error instanceof Error ? error.message : String(error), at: ctx.now() } }
       return
     }
     if (!response.ok || response.body === null) {

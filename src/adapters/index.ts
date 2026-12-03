@@ -9,6 +9,7 @@ import { BuddyAdapter, BUDDY_CN, BUDDY_INTL } from './buddy.js'
 import { TraeAdapter } from './trae.js'
 import { RaccoonAdapter } from './raccoon.js'
 import { QianwenAdapter, QianwenIntlAdapter } from './qianwen.js'
+import { OrcatermAdapter } from './orcaterm.js'
 import { builtinSkeletons } from './skeletons.js'
 import type { AgentAdapter } from '../core/types.js'
 
@@ -46,6 +47,8 @@ const AGENT_ORDER = [
   'qianwen',
   // 千问办公国际版（2026-11-22 接入）：同一套客户端代码的 global 分支。
   'qianwen-intl',
+  // OrcaTerm 于 2026-11-27 接入当天隐藏（工具目录是服务端白名单，插件侧只能对话）：
+  // 适配器类保留、可单独实例化，但不进注册表 —— 与 Trae 同一套处理。
 ] as const
 
 /**
@@ -66,6 +69,7 @@ export function builtinAdapters(): AgentAdapter[] {
   byId.set('raccoon', new RaccoonAdapter())
   byId.set('qianwen', new QianwenAdapter())
   byId.set('qianwen-intl', new QianwenIntlAdapter())
+  byId.set('orcaterm', new OrcatermAdapter())
   for (const skeleton of builtinSkeletons()) {
     if (!IMPLEMENTED_IDS.has(skeleton.id)) byId.set(skeleton.id, skeleton)
   }
@@ -76,6 +80,7 @@ export { OpenCodeAdapter, builtinSkeletons, BuddyAdapter, BUDDY_CN, BUDDY_INTL }
 export { TraeAdapter }
 export { RaccoonAdapter }
 export { QianwenAdapter, QianwenIntlAdapter }
+export { OrcatermAdapter }
 export { parseModelsFromConfig, buddyHeaders, buddyChatHeaders, userAgentFor } from './buddy.js'
 export type { BuddyChatIds, BuddyProduct } from './buddy.js'
 export { BaseAdapter } from './base.js'

@@ -109,6 +109,7 @@ import type {
   AgentCapabilities,
   ChatRequest,
   CheckInResult,
+  CredentialValidationResult,
   ErrorKind,
   HttpInit,
   HttpResult,
@@ -1993,7 +1994,7 @@ export class BuddyAdapter extends BaseAdapter {
   async validateCredentials(
     record: AccountRecord,
     ctx: AdapterContext,
-  ): Promise<{ ok: boolean; message?: string; kind?: ErrorKind }> {
+  ): Promise<CredentialValidationResult> {
     if (this.tokenOf(record) === '') return { ok: false, message: '没有 access_token，请先填凭证', kind: 'auth' }
     const signal = AbortSignal.timeout(Math.min(ctx.config.requestTimeoutMs || 30_000, 30_000))
     try {
@@ -2020,7 +2021,7 @@ export class BuddyAdapter extends BaseAdapter {
           event.usage.cacheReadTokens, event.usage.cacheWriteTokens].some(value => typeof value === 'number' && value > 0)) sawResponse = true
       }
       return sawResponse
-        ? { ok: true, message: `凭证可用（最小对话验证，model=${model}）` }
+        ? { ok: true, scope: 'chat', message: `Model access verified by a minimal chat (model=${model}).` }
         : { ok: false, message: '对话接口未返回有效内容或用量，凭证状态待确认', kind: 'unknown' }
     } catch {
       return { ok: false, message: '对话验证连接失败或超时', kind: 'network' }
