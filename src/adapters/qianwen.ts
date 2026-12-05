@@ -109,6 +109,12 @@ export interface QwenWorkModel {
   name: string
   reasoning: boolean
   vl: boolean
+  /**
+   * 真机实测确认接受图片，但上游目录的 `is_vl` 可能标 false。
+   * 目前只有 `deepseek-flash` 命中：国际版目录写 `is_vl:false`，
+   * 实测同一请求带 `image_url` 返回 200 且 `usage.image_tokens > 0`。
+   */
+  vlVerified?: boolean
   /** 目录倍率；实时目录没给时留空（UI 显示未知倍率），不猜成 ×1。 */
   multiplier?: number
   contextWindow?: number
@@ -196,7 +202,7 @@ export const QIANWEN_INTL_MODELS: readonly QwenWorkModel[] = [
   { id: 'gpt-6.1-sol', name: '旗舰', reasoning: true, vl: true, multiplier: 1, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { id: 'qwen4-max', name: 'Qwen4-Max', reasoning: true, vl: true, multiplier: 1.4 },
   { id: 'qwen3.8-max', name: 'Qwen3.8-Max', reasoning: true, vl: true, multiplier: 1.9 },
-  { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', reasoning: true, vl: false, multiplier: 0.2 },
+  { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', reasoning: true, vl: true, vlVerified: true, multiplier: 0.2 },
   { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash', reasoning: true, vl: true, multiplier: 0.2 },
   { id: 'kimi-k3.1-pro', name: 'Kimi-K3.1-Pro', reasoning: true, vl: true, multiplier: 2.6 },
   { id: 'minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash', reasoning: true, vl: true, multiplier: 0.2, efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
@@ -460,6 +466,10 @@ function localizedField(entry: Record<string, unknown>, field: 'display_name' | 
  * 重复 key 保留第一条 —— 与客户端 `normalizeModelCatalogPayload` 的
  * `duplicate_model_key` 行为一致。未知模型不编造思考档位（`efforts: []`），
  * 已知模型沿用静态表里真机验证过的 `efforts`。
+ *
+ * `is_vl` 不是可信来源：国际版 `deepseek-flash` 标 false，但同账号实测
+ * `image_url` 请求 200 且返回 `image_tokens`。这类模型在静态表里标
+ * `vlVerified`，目录值不得把它降级成纯文本。
  */
 function parseQwenCatalog(body: unknown, known: readonly QwenWorkModel[]): QwenWorkModel[] | undefined {
   const root = asRecord(body)
@@ -486,11 +496,13 @@ function parseQwenCatalog(body: unknown, known: readonly QwenWorkModel[]): QwenW
       : typeof entry.isReasoning === 'boolean'
         ? entry.isReasoning
         : base?.reasoning ?? false
-    const vl = typeof entry.is_vl === 'boolean'
-      ? entry.is_vl
-      : typeof entry.isVl === 'boolean'
-        ? entry.isVl
-        : base?.vl ?? false
+    const vl = base?.vlVerified === true
+      ? true
+      : typeof entry.is_vl === 'boolean'
+        ? entry.is_vl
+        : typeof entry.isVl === 'boolean'
+          ? entry.isVl
+          : base?.vl ?? false
     const multiplier = firstFiniteNumber(entry.price_factor, entry.priceFactor, base?.multiplier)
     const contextWindow = firstFiniteNumber(entry.max_input_tokens, entry.maxInputTokens, base?.contextWindow)
     models.push({

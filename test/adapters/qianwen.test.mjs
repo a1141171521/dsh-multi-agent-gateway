@@ -117,6 +117,9 @@ test('千问办公：模型表与客户端目录一一对齐（13 个 mode，含
   const byId = new Map(QIANWEN_MODELS.map((m) => [m.id, m]))
   assert.equal(byId.get('pro').multiplier, 1)
   assert.equal(byId.get('flash').multiplier, 0.1)
+  // 国内版目录与静态表都声明 DeepSeek-V4.1-Flash 支持图片；
+  // 国际版曾出现 is_vl:false 的目录错误，这里锁住国内版不被带偏。
+  assert.equal(byId.get('deepseek-flash').vl, true)
   assert.equal(byId.get('kimi-k3.1-pro').multiplier, 2.4)
 })
 

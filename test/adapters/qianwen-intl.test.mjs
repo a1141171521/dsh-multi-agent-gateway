@@ -116,6 +116,9 @@ test('千问国际版：模型表与官方 catalog 对齐（去重后 9 个，�
   assert.equal(byId.get('kimi-k3.1-pro').multiplier, 2.6)
   assert.deepEqual(byId.get('gpt-6.1-sol').efforts, ['low', 'medium', 'high', 'xhigh', 'max'])
   assert.deepEqual(byId.get('minimax-m3.1-flash').efforts, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+  // 上游目录对 deepseek-flash 标 is_vl:false，但真机 image_url 请求 200；
+  // 静态兜底也必须按实测声明图片能力，否则目录失败时又会退回纯文本。
+  assert.equal(byId.get('deepseek-flash').vl, true)
 })
 
 test('千问国际版：身份、路径与国内版分开', () => {
@@ -290,6 +293,46 @@ test('千问国际版：余额接口走 qwenwork.ai/user/v2/quota', async () => 
   assert.equal(called, 'https://qwenwork.ai/user/v2/quota')
   assert.equal(quota.remaining, 698.8343)
   assert.equal(quota.unit, 'usd')
+})
+
+test('千问国际版：目录 is_vl=false 的 DeepSeek-V4.1-Flash 仍按实测声明图片输入', async () => {
+  const catalog = {
+    schema_version: 2,
+    catalog: [
+      {
+        key: 'deepseek-flash',
+        i18n: { display_name: { zh: 'DeepSeek-V4.1-Flash' }, description: { zh: '视觉推理，擅长编程与智能体任务' } },
+        price_factor: 0.2,
+        is_reasoning: true,
+        // 上游目录的实际值；真机带 image_url 请求仍返回 200 且 usage.image_tokens=184。
+        is_vl: false,
+        max_input_tokens: 1000000,
+        enable: true,
+      },
+      {
+        key: 'glm-5.3',
+        i18n: { display_name: { zh: '高级' } },
+        price_factor: 1,
+        is_reasoning: true,
+        is_vl: false,
+        enable: true,
+      },
+    ],
+  }
+  const http = async () => ({
+    ok: true,
+    status: 200,
+    kind: 'none',
+    headers: new Headers(),
+    body: catalog,
+    text: JSON.stringify(catalog),
+  })
+  const adapter = new QianwenIntlAdapter()
+  const list = await adapter.getModelMetaList(record({ token: JWT }), makeCtx(http))
+  const deepseek = list.find((m) => m.id === 'deepseek-flash')
+  const glm = list.find((m) => m.id === 'glm-5.3')
+  assert.deepEqual(deepseek.inputModalities, ['text', 'image'])
+  assert.deepEqual(glm.inputModalities, ['text'])
 })
 
 test('千问国际版：没有欢迎礼接口时活动任务如实为空', async () => {

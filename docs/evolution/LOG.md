@@ -1,5 +1,15 @@
 # 中转故障规则记录
 
+## 2026-12-05 · 千问国际版 DeepSeek：目录能力字段与实测不一致
+
+**症状**：千问办公国际版选中 `DeepSeek-V4.1-Flash` 后，DSH 提示「当前模型不支持图片，请切换支持图片的模型」，图片在发送前就被拦下。
+
+**根因**：国际版 `chat-modes` 目录把 `deepseek-flash` 标成 `is_vl:false`，插件原样透传成 `inputModalities:['text']`；但同账号实测 `image_url` 请求返回 200，`usage.prompt_tokens_details.image_tokens=184`，模型实际支持视觉。目录字段与真实能力不一致，代码只信目录。
+
+**修法**：给真机验证过视觉能力的模型加 `vlVerified` 标记；`parseQwenCatalog` 对这类模型不允许被目录的 `is_vl:false` 降级，静态表同步把国际版 `deepseek-flash` 改为 `vl:true`。未验证的模型仍按目录值，不扩大范围；国内版同模型目录本来就是 `is_vl:true`，不受影响。
+
+**检测**：`node --test test/adapters/qianwen-intl.test.mjs`。用 `is_vl:false` 的目录 fixture 断言 DeepSeek 仍声明 `['text','image']`，同时 `glm-5.3` 保持纯文本；真实账号拉目录后同样得到 `['text','image']`。
+
 ## 2026-12-03 · 千问两区与小浣熊：刷新语义与验证范围
 
 **症状**：千问保存 refreshToken 却没有登录态刷新；模型 key 401 后继续复用；拉取模型仍显示旧目录；小浣熊 HTTP 200 业务错误误报凭证可用，凭证测活还会清掉模型风控。
