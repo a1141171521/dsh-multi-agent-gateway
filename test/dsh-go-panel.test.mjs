@@ -185,19 +185,6 @@ test('总览数据：只统计可见平台，隐藏平台不出现', () => {
   assert.equal(data.accountRows[0].title, 'Qoder 主号')
 })
 
-test('未实现的平台不进 DSH Go 登录与模型下拉，已实现的灵犀进', () => {
-  // 过滤判据是 `implemented !== false`：灵犀协议落地后必须进下拉（否则用户
-  // 在 DSH Go 里看不到它），而未实现的占位平台仍然要被挡掉。
-  const { runtime } = fakeRuntime()
-  const state = runtime.snapshotState()
-  state.agents.push({ agentId: 'lingxi', name: 'WPS Lingxi', visible: true, implemented: true, accounts: [] })
-  state.agents.push({ agentId: 'pending', name: 'Pending', visible: true, implemented: false, accounts: [] })
-  runtime.snapshotState = () => state
-  const options = buildModelsPanelData(runtime, 'opencode', null, null, 'en').agentOptions
-  assert.deepEqual(options.map(item => item.value), ['opencode', 'qoder', 'lingxi'])
-  assert.deepEqual(buildLoginPanelData(runtime, null, 'en').agentOptions, options)
-})
-
 test('登录页：开始登录、轮询成功、打开链接', async () => {
   const { runtime, calls } = fakeRuntime()
   const panels = registerAll(runtime)

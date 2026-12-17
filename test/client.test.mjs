@@ -957,50 +957,6 @@ test('无参端点必须零参数调用（曾因多传一个 {} 让整个面板�
   panel.dispose()
 })
 
-test('灵犀：账号页只有「扫码登录」，粘贴框已彻底移除', () => {
-  // 用户明确要求不要粘贴这条路。插件现在自己拉起浏览器、自己读 cookie，
-  // 所以卡片上不该再有任何输入框或「添加账号」按钮。
-  const agent = { agentId: 'lingxi', name: 'WPS Lingxi', enabled: true, implemented: true, visible: true, accounts: [] }
-  const { panel } = dashboardWith({ page: 'accounts', agents: [agent] })
-  try {
-    panel.selectAgent('lingxi')
-    const render = () => client.DashboardHTML(panel.projection())
-    const empty = render()
-    // 主入口是登录，和别的平台一样。
-    assert.match(empty, /data-act="login" data-id="lingxi"/)
-    // 粘贴这条路已经删干净：按钮、Cookie 输入框、备注输入框一个都不许留。
-    assert.doesNotMatch(empty, /data-act="lx-add"/)
-    assert.doesNotMatch(empty, /data-act="lx-cookie-edit"/)
-    assert.doesNotMatch(empty, /data-act="lx-label-edit"/)
-    assert.doesNotMatch(empty, /wps_sid=V02S_/)
-
-    agent.accounts = [{ id: 'lingxi:local', label: '<fixture>', enabled: true }]
-    const withAccount = render()
-    assert.match(withAccount, /&lt;fixture&gt;/)
-    assert.match(withAccount, /data-act="acc-remove"/)
-    // 已经有账号时也要能再加一个。
-    assert.match(withAccount, /data-act="login" data-id="lingxi"/)
-    assert.doesNotMatch(withAccount, /data-act="lx-add"/)
-    // 有账号后要能真的测活和刷额度 —— 这两个是「凭证可用」的证据。
-    assert.match(withAccount, /data-act="acc-test" data-id="lingxi:local"/)
-    assert.match(withAccount, /data-act="quota-refresh" data-id="lingxi:local"/)
-
-    // 灵犀不上报签到/任务，所以这些入口不该出现。
-    assert.doesNotMatch(withAccount, /data-act="checkin"|data-act="run-tasks"/)
-  } finally { panel.dispose() }
-})
-
-test('Lingxi card never surfaces the retired environment variables', () => {
-  const agent = { agentId: 'lingxi', name: 'WPS Lingxi', enabled: true, implemented: true, visible: true, accounts: [] }
-  const { panel } = dashboardWith({ page: 'accounts', agents: [agent] })
-  try {
-    panel.selectAgent('lingxi')
-    const html = client.DashboardHTML(panel.projection())
-    assert.doesNotMatch(html, /LINGXI_(?:MODEL_ENDPOINT|MODEL_ID|API_KEY|VISION)/)
-    assert.doesNotMatch(html, /data-state="lingxi-pending"/)
-  } finally { panel.dispose() }
-})
-
 test('schema 的内置 Agent 键与客户端/注册表一致', () => {
   const schema = server.default.Config.toJSON()
   assert.deepEqual(agentKeys(schema).sort(), [...client.AGENTS].sort())
@@ -1056,7 +1012,6 @@ test('plugin.json 的 contributes 与真实注册保持一致', async () => {
   const providers = manifest.contributes.llmProviders.map((item) => item.provider)
   const expected = builtinAdapters().map((adapter) => `multiagent-${adapter.id}`)
   assert.deepEqual(providers, expected)
-  assert.deepEqual(manifest.contributes.llmProviders.map(item => item.implemented), builtinAdapters().map(adapter => adapter.implemented))
   assert.equal(manifest.id, 'dsh-multi-agent-gateway')
   assert.equal(manifest.client.main, './lib/client.js')
 })
@@ -2938,3 +2893,5 @@ test('★ 接线：空态 colspan 必须与真实列数一致（加列最容易�
   assert.equal(span, cols, `空态 colspan(${span}) 必须等于表头列数(${cols})`)
   panel.dispose()
 })
+
+

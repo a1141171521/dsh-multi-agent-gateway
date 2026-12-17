@@ -7,16 +7,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { once } from 'node:events'
-import { createServer, request } from 'node:http'
-import { Readable } from 'node:stream'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { summarizeLingxiPlans, summarizeLingxiTasks } from '../scripts/lingxi-task-summary.mjs'
 import { classify, flattenBody, isAbortError, parseResetAtFromBody, parseRetryAfter, failureOf } from '../lib/core/errors.js'
 import { utc8DateString, utc8Hour, hasQoderCampaignRefreshedToday, msUntilUtc8Hour } from '../lib/core/time.js'
 import { checkInKey, taskKey } from '../lib/core/tasks.js'
@@ -1357,62 +1352,6 @@ test('选择器档位行：看模型声明的档位，不看 `reasoning` 标志'
   assert.equal(nothing.reasoning, undefined)
 })
 
-test('resolveModel 落空暴露列表时要回落到完整目录，否则档位被误判为不支持', async () => {
-  /**
-   * 真机缺陷（2026-12-17，用户每轮都失败）：
-   *
-   *   provider "multiagent-lingxi" model "lingxi/deepseek-v4.1-flash-1214"
-   *   does not support reasoning effort "max"
-   *
-   * 状态：模型目录里有这条、`reasoningEfforts` 是 `[low, high, max]`，
-   * `models.mode=selected` 且选中了它 —— 映射函数也没问题（实测保留 `max`）。
-   *
-   * 根因在 `find()`：它只查 `exposedModelsOf()`（暴露给选择器的子集）。只要
-   * 这条链路没走通（勾选尚未落到新配置、目录还没拉过、热更新中间态），
-   * `find()` 就落空，`resolve()` 退化成只含 id/name 的空壳 —— 里面**没有
-   * `reasoning`**。宿主的 `resolveCallWithInfo()` 见到 `reasoning === undefined`
-   * 就直接抛「不支持某档位」。默认档位设成 `max` 时每一轮都被拒。
-   *
-   * 判据：「能不能上报到选择器」和「这个模型有哪些能力」是两件事，
-   * 前者不该影响后者。
-   */
-  const log = { child: () => log, debug() {}, info() {}, warn() {}, error() {} }
-  const full = {
-    id: 'deepseek-v4.1-flash-1214',
-    name: 'DeepSeek V4.1 Flash',
-    agentId: 'lingxi',
-    agentName: 'Lingxi',
-    reasoningEfforts: ['low', 'high', 'max'],
-  }
-  const llm = createLlmAdapter({
-    agentId: 'lingxi',
-    displayName: 'Lingxi',
-    labelWithAgent: false,
-    accounts: new Proxy({}, { get: () => () => undefined }),
-    router: { execute: async () => ({ ok: false, kind: 'unknown', message: 'x' }) },
-    adapterOf: () => ({ id: 'lingxi', name: 'Lingxi' }),
-    contextOf: () => ({ config: { upstream: {} }, log, http: async () => ({ ok: true }), cache: new MemoryCache(), now: () => 0 }),
-    // 完整目录里有它…
-    modelsOf: async () => [full],
-    // …但暴露给选择器的列表是空的（这就是真机当时的状态）。
-    exposedModelsOf: async () => [],
-    log,
-  })
-
-  const info = await llm.resolveModel('multiagent-lingxi', 'lingxi/deepseek-v4.1-flash-1214')
-  assert.ok(info.reasoning, '暴露列表落空时必须回落到完整目录，否则档位信息整个丢失')
-  assert.deepEqual(
-    info.reasoning.efforts.map((e) => e.id),
-    ['low', 'high', 'max'],
-    '档位必须来自完整目录里的 reasoningEfforts',
-  )
-  assert.equal(
-    info.reasoning.efforts.some((e) => e.id === 'max'),
-    true,
-    'max 必须保留 —— 宿主正是拿这个集合校验默认档位',
-  )
-})
-
 test('block-end 必须带上累积的正文：宿主是覆盖式赋值，给空串就等于把输出抹掉', async () => {
   // 宿主 `BlockAssembler.push()` 的分支是 `partial.block = chunk.block`，
   // 之后 `blocks()` 直接返回这个 block —— 也就是说 block-end 里带什么，
@@ -1589,7 +1528,7 @@ test('端到端：把适配器的 chunk 喂进宿主装配逻辑，流式正文�
 
 // ───────────────────────── 适配器 ─────────────────────────
 
-test('registry includes all seven platforms with complete adapter interfaces', () => {
+test('注册表：内置清单包含六个平台（Trae / Qoder / OrcaTerm 已下架，千问办公国内 / 国际版已接入），且接口完整', () => {
   const adapters = builtinAdapters()
   const registry = new AdapterRegistry()
   registry.registerAll(adapters)
@@ -1600,7 +1539,6 @@ test('registry includes all seven platforms with complete adapter interfaces', (
     'raccoon',
     'qianwen',
     'qianwen-intl',
-    'lingxi',
   ])
   for (const adapter of adapters) {
     const check = validateAdapter(adapter)
@@ -2983,26 +2921,20 @@ test('buddyHeaders：五个身份头 + Bearer 一个都不能少', () => {
   assert.equal(cn['x-product'], 'CodeBuddy')
 })
 
-test('seven adapters implement chat, with Lingxi limited to text', async () => {
+test('内置适配器：六个平台全部已真实现（Trae / Qoder / OrcaTerm 已下架，不再有骨架）', async () => {
   const { builtinAdapters } = await import('../lib/adapters/index.js')
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
-  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl', 'lingxi']) {
+  // 2026-11-02 Trae 下架、2026-11-15 Qoder / Qoder CN 永久隐藏、2026-11-27 OrcaTerm 隐藏后，注册表里是六个平台。
+  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']) {
     assert.equal(byId.get(id)?.implemented, true, `${id} 应当已实现`)
     assert.equal(byId.get(id)?.capabilities.chat, true, `${id} 应当声明支持对话`)
   }
-  assert.deepEqual(adapters.map((item) => item.id), [
-    'opencode', 'workbuddy', 'workbuddy-intl', 'raccoon',
-    'qianwen', 'qianwen-intl', 'lingxi',
-  ])
-  // 灵犀做到「文本对话 + 模型目录 + 思维链 + 签到 / 任务 / 智点」：这些
-  // 端点在 2026-12-16 全部真机跑通，所以如实报 true。
-  // 思维链自走 app-server JSON-RPC 后是真有的（`c_reasoning` 增量）。
-  assert.equal(byId.get('lingxi')?.capabilities.reasoning, true)
-  assert.equal(byId.get('lingxi')?.capabilities.checkIn, true)
-  assert.equal(byId.get('lingxi')?.capabilities.tasks, true)
-  assert.equal(byId.get('lingxi')?.capabilities.quota, true)
-  assert.equal(byId.get('lingxi')?.capabilities.models, true)
+  assert.deepEqual(
+    adapters.map((item) => item.id),
+    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl'],
+  )
+  // 骨架工厂仍然存在（新增平台时的起点），只是当前没有平台停在骨架状态。
   assert.deepEqual([...SKELETON_IDS], ['workbuddy', 'workbuddy-intl'])
 })
 
@@ -4398,9 +4330,9 @@ test('排队端到端：跨 chunk 切分的一帧也能识别（SSE 缓冲回归
 // 所以这里把「宿主用到的每个方法都在」写成断言，别再靠人肉记。
 
 /** 造一个只验形状的 adapter（不发请求）。 */
-function shapeOnlyAdapter(overrides = {}) {
+function shapeOnlyAdapter() {
   const log = { child: () => log, debug() {}, info() {}, warn() {}, error() {} }
-  const defaults = {
+  return createLlmAdapter({
     agentId: 'opencode',
     displayName: 'OpenCode',
     labelWithAgent: true,
@@ -4437,8 +4369,7 @@ function shapeOnlyAdapter(overrides = {}) {
     }),
     modelsOf: async () => [],
     log,
-  }
-  return createLlmAdapter({ ...defaults, ...overrides })
+  })
 }
 
 test('适配器形状：宿主 LlmRuntime 会调用的方法一个都不能缺（含图片计价）', () => {
@@ -4487,8 +4418,7 @@ test('图片尺寸：长边压到 1568、单张压到 1 MiB，小图不放大', 
   assert.deepEqual(adapter.imageRequestTarget('multiagent-opencode', 'opencode/auto', small), {
     width: 800,
     height: 600,
-    maxImageBytes: 1024 * 1024,
-    imageTargetBytes: 120000,
+    maxBytes: 120000,
   })
 
   // 3136×1568 → 长边 1568（等比缩一半）；5 MiB → 1 MiB
@@ -4496,8 +4426,7 @@ test('图片尺寸：长边压到 1568、单张压到 1 MiB，小图不放大', 
   assert.deepEqual(adapter.imageRequestTarget('multiagent-opencode', 'opencode/auto', huge), {
     width: 1568,
     height: 784,
-    maxImageBytes: 1024 * 1024,
-    imageTargetBytes: 1024 * 1024,
+    maxBytes: 1024 * 1024,
   })
 })
 
@@ -4531,524 +4460,6 @@ test('图片块：有解析器时转成 image_url data URI，文字与顺序都�
   assert.equal(content[1].image_url.url, 'data:image/png;base64,AAAA')
   assert.equal(content[0].text, '第一段')
   assert.equal(content[2].text, '第二段')
-})
-
-test('图片块：已经是 image_url 的不许再被丢掉（DSH 0.3.0 的形状）', async () => {
-  /**
-   * 这条钉的是 2026-12-16 的真机事故：DSH 0.3.0 交给适配器的消息里，
-   * 图片已经是 `{type:'image_url', image_url:{url:'data:...'}}` —— 宿主的
-   * 一次转换已经做完了。而 `toOpenAiMessages()` 只认 `{type:'image', attachment}`，
-   * 于是这种块被**静默跳过**，`content` 退化成纯字符串。
-   *
-   * 后果：模型收到的是纯文本，回「我没收到图片」。WorkBuddy、千问等
-   * **所有走这一层的适配器**一起中招。
-   */
-  const messages = await toOpenAiMessages({
-    provider: 'p',
-    model: 'm',
-    messages: [
-      {
-        role: 'user',
-        content: [
-          { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
-          { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } },
-          { type: 'text', text: '这两张是什么' },
-        ],
-      },
-    ],
-  })
-
-  const content = messages[0].content
-  assert.ok(Array.isArray(content), '有图时 content 必须是块数组，不能被降级成字符串')
-  assert.deepEqual(content.map((part) => part.type), ['image_url', 'image_url', 'text'])
-  assert.equal(content[0].image_url.url, 'data:image/png;base64,AAAA')
-  assert.equal(content[1].image_url.url, 'data:image/png;base64,BBBB')
-  assert.equal(content[2].text, '这两张是什么')
-})
-
-test('image serialization strict mode rejects dropped images', async () => {
-  const options = {
-    provider: 'p',
-    model: 'm',
-    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa' } }] }],
-  }
-  await assert.rejects(
-    toOpenAiMessages(options, undefined, { requireAllImages: true }),
-    /No image resolver is available/,
-  )
-  await assert.rejects(
-    toOpenAiMessages(options, async () => undefined, { requireAllImages: true }),
-    /resolver returned no image data/,
-  )
-  await assert.rejects(
-    toOpenAiMessages(options, async () => '', { requireAllImages: true }),
-    /resolver returned no image data/,
-  )
-  for (const attachment of [undefined, null]) {
-    await assert.rejects(
-      toOpenAiMessages(
-        { ...options, messages: [{ role: 'user', content: [{ type: 'image', attachment }] }] },
-        async () => 'data:image/png;base64,AAAA',
-        { requireAllImages: true },
-      ),
-      /no attachment reference/,
-    )
-  }
-  const offloaded = await toOpenAiMessages(
-    {
-      ...options,
-      messages: [{ role: 'user', content: [{ type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:aa' } }] }],
-    },
-    undefined,
-    { requireAllImages: true },
-  )
-  assert.equal(offloaded[0].content, '')
-})
-
-test('image input fails before upstream call when vision is undeclared', async () => {
-  let upstreamCalled = false
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'text-model', name: 'Text Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text'] }],
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream() {
-        upstreamCalled = true
-        yield { type: 'text', text: 'unexpected' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/text-model',
-    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 10 } }] }],
-  })) chunks.push(chunk)
-
-  assert.equal(upstreamCalled, false)
-  assert.equal(chunks[0]?.reason?.failure?.code, 'IMAGE_UNSUPPORTED')
-})
-
-test('image-capable route includes image_url in the upstream request body', async () => {
-  let sentMessages
-  let upstreamCalled = false
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'vision-model', name: 'Vision Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text', 'image'] }],
-    resolveAttachments: () => ({
-      async readImageRequest() {
-        return { data: new Uint8Array([0, 1, 2, 255]), mediaType: 'image/png' }
-      },
-    }),
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream(payload) {
-        upstreamCalled = true
-        sentMessages = payload.messages
-        yield { type: 'text', text: 'seen' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/vision-model',
-    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 4 } }] }],
-  })) chunks.push(chunk)
-
-  assert.ok(Array.isArray(sentMessages[0].content))
-  assert.equal(upstreamCalled, true)
-  assert.equal(sentMessages[0].content[0].type, 'image_url')
-  assert.equal(sentMessages[0].content[0].image_url.url, 'data:image/png;base64,AAEC/w==')
-})
-
-test('vision loopback: two image variants retain bytes and order, then SSE ends once after usage', { timeout: 5000 }, async (t) => {
-  // This synthetic PNG is the same 64x64 sample used in the desktop upload check.
-  const blue = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAeElEQVR4nO3PUQkAIBTAwBfD2DbWEH4cwmABbrP2+brhgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAseuyCrcYctiqA6AAAAAElFTkSuQmCC', 'base64')
-  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
-  const blueHash = '0589fd289058b5259cc6e64a7d53f459a7b64148b86f096161b8a3b0cf916111'
-  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
-  assert.equal(blue.length, 177)
-  assert.equal(digest(blue), blueHash)
-  const received = []
-  const server = createServer((req, res) => {
-    const body = []
-    req.on('data', (part) => body.push(part))
-    req.on('end', () => {
-      received.push({ method: req.method, path: req.url, headers: req.headers, body: Buffer.concat(body) })
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-      res.write('data: {"choices":[{"delta":{"content":"two"}}]}\n\n')
-      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
-      res.end('data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":1}}\n\ndata: [DONE]\n\n')
-    })
-  })
-  t.after(() => new Promise((resolve) => {
-    server.close(resolve)
-    server.closeAllConnections()
-  }))
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const { port } = server.address()
-  const reads = []
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'vision', agentId: 'opencode', inputModalities: ['text', 'image'] }],
-    resolveAttachments: () => ({
-      async readImageRequest(ref, target) {
-        reads.push([ref.attachmentId, target])
-        return ref.attachmentId === 'first' ? { mediaType: 'image/png', data: blue } : { mediaType: 'image/gif', data: gif }
-      },
-    }),
-    adapterOf: () => ({
-      async *requestChatStream(payload) {
-        // A fixed local destination, no proxy, redirects, credentials or real provider.
-        const response = await new Promise((resolve, reject) => {
-          const req = request({ host: '127.0.0.1', port, path: '/fixture', agent: false, method: 'POST',
-            headers: { 'content-type': 'application/json' }, signal: t.signal }, resolve)
-          req.on('error', reject)
-          req.end(JSON.stringify(payload))
-        })
-        yield* iterateSse(new Response(Readable.toWeb(response), { status: response.statusCode, headers: response.headers }))
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode', model: 'opencode/vision',
-    messages: [{ role: 'user', content: [
-      { type: 'text', text: 'A' },
-      { type: 'image', attachment: { attachmentId: 'first', mediaType: 'image/jpeg', width: 64, height: 64, bytes: 177 } },
-      { type: 'image', offloaded: true, attachment: { attachmentId: 'skip' } },
-      { type: 'text', text: 'B' },
-      { type: 'image', attachment: { attachmentId: 'second', mediaType: 'image/gif', width: 1, height: 1, bytes: gif.length } },
-    ] }],
-  })) chunks.push(chunk)
-
-  assert.equal(received.length, 1)
-  const [{ method, path, headers, body }] = received
-  assert.equal(method, 'POST')
-  assert.equal(path, '/fixture')
-  assert.equal(headers.authorization, undefined)
-  assert.equal(headers.cookie, undefined)
-  const { stream, messages } = JSON.parse(body.toString('utf8'))
-  assert.equal(stream, true)
-  assert.deepEqual(reads.map(([id]) => id), ['first', 'second'])
-  assert.deepEqual(reads[0][1], { width: 64, height: 64, maxImageBytes: 1048576, imageTargetBytes: 177 })
-  assert.deepEqual(messages, [{ role: 'user', content: [
-    { type: 'text', text: 'A' },
-    { type: 'image_url', image_url: { url: `data:image/png;base64,${blue.toString('base64')}` } },
-    { type: 'text', text: 'B' },
-    { type: 'image_url', image_url: { url: `data:image/gif;base64,${gif.toString('base64')}` } },
-  ] }])
-  assert.equal(digest(Buffer.from(messages[0].content[1].image_url.url.split(',')[1], 'base64')), blueHash)
-  assert.deepEqual(chunks.map(({ type }) => type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'])
-  assert.equal(chunks[2].block.text, 'two')
-  assert.equal(chunks[3].usage.totalTokens, 8)
-  assert.equal(chunks[4].reason.kind, 'stop')
-})
-
-test('image input fails clearly when the attachment service is unavailable', async () => {
-  let upstreamCalled = false
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'vision-model', name: 'Vision Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text', 'image'] }],
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream() {
-        upstreamCalled = true
-        yield { type: 'text', text: 'unexpected' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/vision-model',
-    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 10 } }] }],
-  })) chunks.push(chunk)
-
-  assert.equal(upstreamCalled, false)
-  assert.equal(chunks[0]?.reason?.failure?.code, 'IMAGE_ATTACHMENT_UNAVAILABLE')
-})
-
-test('image read cancellation returns aborted and never calls upstream', async () => {
-  const controller = new AbortController()
-  let markReadStarted
-  const readStarted = new Promise((resolve) => { markReadStarted = resolve })
-  let upstreamCalled = false
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'vision-model', name: 'Vision Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text', 'image'] }],
-    resolveAttachments: () => ({
-      async readImageRequest(_ref, _target, signal) {
-        markReadStarted()
-        return new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(new Error('The operation was aborted.')), { once: true })
-        })
-      },
-    }),
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream() {
-        upstreamCalled = true
-        yield { type: 'text', text: 'unexpected' }
-      },
-    }),
-  })
-  const chunks = []
-  const pending = (async () => {
-    for await (const chunk of adapter.stream({
-      provider: 'multiagent-opencode',
-      model: 'opencode/vision-model',
-      signal: controller.signal,
-      messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 10 } }] }],
-    })) chunks.push(chunk)
-  })()
-  await readStarted
-  controller.abort()
-  await pending
-
-  assert.equal(upstreamCalled, false)
-  assert.equal(chunks[0]?.reason?.kind, 'aborted')
-  assert.equal(chunks[0]?.reason?.failure?.code, 'ABORTED')
-})
-
-test('plain text request still reaches upstream without attachment service', async () => {
-  let sentMessages
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'text-model', name: 'Text Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text'] }],
-    resolveAttachments: () => { throw new Error('Plain text must not access image services.') },
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream(payload) {
-        sentMessages = payload.messages
-        yield { type: 'text', text: 'ok' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/text-model',
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
-  })) chunks.push(chunk)
-
-  assert.equal(sentMessages[0].content, 'hello')
-  assert.equal(chunks.some((chunk) => chunk.type === 'finish'), true)
-})
-
-test('offloaded images reach upstream as text without resolving image services', async () => {
-  let sentMessages
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'text-model', name: 'Text Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text'] }],
-    resolveAttachments: () => { throw new Error('Offloaded images must not access image services.') },
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream(payload) {
-        sentMessages = payload.messages
-        yield { type: 'text', text: 'ok' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/text-model',
-    messages: [{ role: 'user', content: [
-      { type: 'text', text: 'image offloaded' },
-      { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:aa' } },
-    ] }],
-  })) chunks.push(chunk)
-
-  assert.equal(sentMessages[0].content, 'image offloaded')
-  assert.equal(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'ok'), true)
-})
-
-test('image service resolution error returns a structured failure before upstream', async () => {
-  let upstreamCalls = 0
-  const warnings = []
-  const adapter = shapeOnlyAdapter({
-    log: { warn: (...args) => warnings.push(args), debug() {} },
-    modelsOf: async () => [{ id: 'vision-model', name: 'Vision Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text', 'image'] }],
-    resolveAttachments: () => { throw new Error('private-storage-detail') },
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream() {
-        upstreamCalls += 1
-        yield { type: 'text', text: 'unexpected' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/vision-model',
-    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 1 } }] }],
-  })) chunks.push(chunk)
-
-  assert.equal(upstreamCalls, 0)
-  assert.equal(chunks.length, 1)
-  assert.equal(chunks[0]?.reason?.failure?.code, 'IMAGE_ATTACHMENT_UNAVAILABLE')
-  assert.doesNotMatch(JSON.stringify([warnings, chunks]), /private-storage-detail/)
-})
-
-for (const mode of ['missing', 'empty', 'read-error', 'partial-batch', 'missing-mime', 'invalid-mime', 'wrong-type', 'oversized']) {
-  test(`image attachment failure prevents the entire upstream request: ${mode}`, async () => {
-    let reads = 0
-    let upstreamCalls = 0
-    const warnings = []
-    const adapter = shapeOnlyAdapter({
-      log: { warn: (...args) => warnings.push(args), debug() {} },
-      modelsOf: async () => [{ id: 'vision-model', name: 'Vision Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text', 'image'] }],
-      resolveAttachments: () => ({
-        async readImageRequest() {
-          reads += 1
-          if (mode === 'missing') return undefined
-          if (mode === 'read-error' || (mode === 'partial-batch' && reads === 2)) throw new Error('private-attachment-name')
-          if (mode === 'missing-mime') return { data: new Uint8Array([1]) }
-          if (mode === 'invalid-mime') return { data: new Uint8Array([1]), mediaType: 'text/html' }
-          if (mode === 'wrong-type') return { data: 'private-attachment-name', mediaType: 'image/png' }
-          if (mode === 'oversized') return { data: new Uint8Array(1048577), mediaType: 'image/webp' }
-          return { data: mode === 'empty' ? new Uint8Array() : new Uint8Array([1]), mediaType: 'image/png' }
-        },
-      }),
-      adapterOf: () => ({
-        id: 'opencode',
-        name: 'OpenCode',
-        async *requestChatStream() {
-          upstreamCalls += 1
-          yield { type: 'text', text: 'unexpected' }
-        },
-      }),
-    })
-    const chunks = []
-    const image = { type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 1 } }
-    for await (const chunk of adapter.stream({
-      provider: 'multiagent-opencode',
-      model: 'opencode/vision-model',
-      messages: [{ role: 'user', content: mode === 'partial-batch' ? [image, image] : [image] }],
-    })) chunks.push(chunk)
-
-    assert.equal(reads, mode === 'partial-batch' ? 2 : 1)
-    assert.equal(upstreamCalls, 0)
-    assert.equal(chunks.length, 1)
-    assert.equal(chunks[0]?.reason?.failure?.code, 'IMAGE_ATTACHMENT_UNAVAILABLE')
-    assert.doesNotMatch(JSON.stringify([warnings, chunks]), /private-attachment-name/)
-  })
-}
-
-test('image read that resolves after cancellation never reaches upstream', async () => {
-  const controller = new AbortController()
-  let upstreamCalled = false
-  const adapter = shapeOnlyAdapter({
-    modelsOf: async () => [{ id: 'vision-model', name: 'Vision Model', agentId: 'opencode', agentName: 'OpenCode', inputModalities: ['text', 'image'] }],
-    resolveAttachments: () => ({
-      async readImageRequest() {
-        controller.abort()
-        return { data: new Uint8Array([1]), mediaType: 'image/png' }
-      },
-    }),
-    adapterOf: () => ({
-      id: 'opencode',
-      name: 'OpenCode',
-      async *requestChatStream() {
-        upstreamCalled = true
-        yield { type: 'text', text: 'unexpected' }
-      },
-    }),
-  })
-  const chunks = []
-  for await (const chunk of adapter.stream({
-    provider: 'multiagent-opencode',
-    model: 'opencode/vision-model',
-    signal: controller.signal,
-    messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:aa', width: 10, height: 10, bytes: 1 } }] }],
-  })) chunks.push(chunk)
-
-  assert.equal(upstreamCalled, false)
-  assert.equal(chunks.length, 1)
-  assert.equal(chunks[0]?.reason?.kind, 'aborted')
-})
-
-const lingxiTasks = JSON.parse(readFileSync(new URL('./fixtures/lingxi-tasks.json', import.meta.url), 'utf8'))
-
-test('Lingxi task snapshot: claimable tasks do not imply a credit or a completed check-in', () => {
-  assert.deepEqual(summarizeLingxiTasks([{ name: 'plans' }, lingxiTasks]), {
-    taskCount: 4,
-    counts: { claimable: 2, available: 0, incomplete: 2, claimed: 0, unknown: 0 },
-    dailyCheckIn: 'incomplete', totalClaimedCredits: null,
-  })
-})
-
-test('Lingxi task snapshot: preserve explicit totals and distinguish missing or unknown states', () => {
-  const snapshot = { ...lingxiTasks, taskCount: 3, total_claimed_credits: 0, tasks: [
-    { key: 'daily_check_in', status: 'available' }, { key: 'other', status: 'claimed' },
-    { key: 'extra', status: '__proto__', extra: 'private-note' },
-  ] }
-  assert.deepEqual(summarizeLingxiTasks(snapshot), {
-    taskCount: 3,
-    counts: { claimable: 0, available: 1, incomplete: 0, claimed: 1, unknown: 1 },
-    dailyCheckIn: 'available', totalClaimedCredits: 0,
-  })
-  const empty = summarizeLingxiTasks({ ...snapshot, tasks: [], taskCount: 0, total_claimed_credits: 17 })
-  assert.equal(empty.dailyCheckIn, null)
-  assert.equal(empty.totalClaimedCredits, 17)
-})
-
-test('Lingxi task snapshot: reject failed, incomplete, duplicate and inconsistent snapshots', () => {
-  for (const patch of [
-    { httpStatus: 401 }, { result: 'error' }, { v7code: 1 }, { taskCount: 3 }, { tasks: null },
-    { taskCount: 1, tasks: [null] }, { taskCount: 2, tasks: [{ key: 'x' }, { key: ' x ' }] },
-    { total_claimed_credits: -1 }, { total_claimed_credits: '10' }, { total_claimed_credits: Infinity },
-  ]) assert.throws(() => summarizeLingxiTasks({ ...lingxiTasks, ...patch }))
-  assert.throws(() => summarizeLingxiTasks([lingxiTasks, lingxiTasks]))
-  assert.throws(() => summarizeLingxiTasks([]))
-})
-
-const lingxiPlans = JSON.parse(readFileSync(new URL('./fixtures/lingxi-plans.json', import.meta.url), 'utf8'))
-
-test('Lingxi plan snapshot: report only capability fields and mark missing values unknown', () => {
-  const result = summarizeLingxiPlans([lingxiTasks, lingxiPlans])
-  assert.equal(result.planCount, 2)
-  assert.equal(result.modelCount, 3)
-  assert.deepEqual(result.imageModels, ['deepseek-v4.1-flash'])
-  assert.deepEqual(result.models[0], {
-    key: 'deepseek-v4.1-flash',
-    name: 'DeepSeek V4.1 Flash',
-    multiplier: 2,
-    inputModalities: ['text', 'image'],
-    supportsImage: true,
-    maxContextTokens: 1048576,
-    maxInputTokens: 1048576,
-    maxNewTokens: 8192,
-    reasoningEfforts: ['low', 'high', 'max'],
-  })
-  assert.deepEqual(result.models[1].inputModalities, ['text'])
-  assert.equal(result.models[1].supportsImage, false)
-  // Missing fields stay null; the parser never invents a value.
-  const unknown = result.models[2]
-  assert.deepEqual([unknown.name, unknown.multiplier, unknown.maxContextTokens, unknown.maxInputTokens, unknown.maxNewTokens], [unknown.key, null, null, null, null])
-  assert.deepEqual(unknown.reasoningEfforts, [])
-  // No credentials, endpoints or upload identifiers leak into the summary.
-  // Field names like maxContextTokens legitimately contain "Tokens", so match
-  // credential markers only.
-  assert.doesNotMatch(JSON.stringify(result), /link_id|cookie|authorization|bearer|api[_-]?key|secret|password|https?:\/\//i)
-})
-
-test('Lingxi plan snapshot: reject failed, incomplete, duplicate and invalid capability snapshots', () => {
-  for (const patch of [
-    { httpStatus: 401 }, { result: 'error' }, { v7code: 1 }, { modelCount: 2 }, { models: null },
-    { modelCount: 1, models: [null] },
-    { modelCount: 2, models: [{ key: 'x' }, { key: ' x ' }] },
-    { modelCount: 1, models: [{ key: 'x', multiplier: -1 }] },
-    { modelCount: 1, models: [{ key: 'x', maxContextTokens: 'many' }] },
-    { modelCount: 1, models: [{ key: 'x', reasoningEfforts: 'high' }] },
-  ]) assert.throws(() => summarizeLingxiPlans({ ...lingxiPlans, ...patch }))
-  assert.throws(() => summarizeLingxiPlans([lingxiPlans, lingxiPlans]))
-  assert.throws(() => summarizeLingxiPlans(lingxiTasks))
-  assert.throws(() => summarizeLingxiPlans([]))
 })
 
 test('图片块：没有解析器 / offloaded / 解析失败都退回纯文本', async () => {

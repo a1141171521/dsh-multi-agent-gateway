@@ -54,7 +54,6 @@ export const AGENT_UPSTREAM_DEFAULTS: Record<string, Record<string, string>> = {
     pricingProvider: 'opencode',
   },
   trae: { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
-  lingxi: { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
   workbuddy: { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
   'workbuddy-intl': { chatBaseUrl: '', apiBaseUrl: '', modelsUrl: '' },
   /**
@@ -116,14 +115,20 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
   raccoon: '商汤小浣熊',
   qianwen: '千问办公',
   'qianwen-intl': '千问办公国际版',
-  lingxi: 'WPS Lingxi',
   orcaterm: 'OrcaTerm',
 }
 
 /**
  * 这一期**对外露出**的平台。
  *
- * 已注册的待实现平台保留配置键，默认隐藏。界面、清单和注册表仍按同一顺序排列。
+ * 四个平台**全部真实现**（Trae 已于 2026-11-02 下架，Qoder / Qoder CN 于
+ * 2026-11-15 永久隐藏；三者都见 `RETIRED_AGENTS`）。
+ *
+ * ⚠️ 这个数组只影响「**默认值**」—— 用户配置里显式写了 `visible` 就以配置为准。
+ * 它与 `adapters/index.ts` 的 `AGENT_ORDER`、`client.js` 的 `AGENTS`、
+ * `plugin.json` 的 `contributes.llmProviders` 必须保持**同一组 id**：
+ * 四份漂移的症状是「设置页有、选择器没有」这类只在界面上看得见的怪事
+ * （`test/client.test.mjs` 有断言钉住后三者）。
  */
 export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
   'opencode',
@@ -146,18 +151,6 @@ export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
   'raccoon',
   'qianwen',
   'qianwen-intl',
-  /**
-   * WPS 灵犀。
-   *
-   * 与 `raccoon` 同一标准：本机全链路实测过才加进来 —— 建会话、WS attach、
-   * `user.input` 到 `run.end` 整轮真跑通，模型目录 14 条含倍率/上下文/档位，
-   * 见 `src/adapters/lingxi.ts` 文件头那张表。
-   *
-   * ⚠️ 之所以这里曾经不含它：早期只有一份**未验证的**通用 Chat Completions
-   * 原型（依赖三个虚构的环境变量），当时默认关闭是正确处置。协议落地后
-   * 恢复默认可见。
-   */
-  'lingxi',
 ]
 
 /**
@@ -349,20 +342,20 @@ const ContextWindowSchema = Schema.object({
     .description('按模型覆盖，格式 `模型id=长度`，逗号或换行分隔。例：`deepseek-v4.1-flash-free=131072`。'),
 })
 
-const makeAgentSchema = (activeByDefault: boolean) => Schema.object({
+const AgentSchema = Schema.object({
   enabled: Schema.boolean()
-    .default(activeByDefault)
+    .default(true)
     .volatile()
     .description('是否启用这个 Agent。关掉后：不再路由请求，也不再往模型选择器上报模型。'),
   visible: Schema.boolean()
-    .default(activeByDefault)
+    .default(true)
     .volatile()
     .description(
       '是否在设置页露出这个平台。与「启用」是两件事：隐藏的平台既不注册 provider，也不进模型选择器。' +
         '这一期只露出 OpenCode / WorkBuddy / WorkBuddy International。',
     ),
   exposeModels: Schema.boolean()
-    .default(activeByDefault)
+    .default(true)
     .volatile()
     .description('是否把该 Agent 的模型上报给 DSH 模型选择器（对话框里的模型下拉）。'),
   labelWithAgent: Schema.boolean()
@@ -386,18 +379,6 @@ const makeAgentSchema = (activeByDefault: boolean) => Schema.object({
     .min(0)
     .description('每个账号每分钟最多几次请求（0 = 不限）。防止触发上游风控。'),
 })
-
-const AgentSchema = makeAgentSchema(true)
-
-/**
- * 灵犀的默认开关跟着 `DEFAULT_VISIBLE_AGENTS` 走，不单独写死。
- *
- * 历史原因：协议未验证时灵犀是 fail-closed 占位，默认三项都是 `false`。
- * 现在协议落地（`src/adapters/lingxi.ts` 文件头的实测表），它回到和
- * 其它已上线平台同一条规则 —— 避免再出现「`Config({})` 与 `resolveConfig`
- * 各写一套默认值」那次不一致（当时设置页把灵犀显示成已启用）。
- */
-const lingxiDefault = DEFAULT_VISIBLE_AGENTS.includes('lingxi')
 
 /** 网关（路由）的 schema。 */
 const GatewaySchema = Schema.object({
@@ -453,7 +434,6 @@ export const Config = Schema.object({
     raccoon: AgentSchema.description('商汤小浣熊'),
     qianwen: AgentSchema.description('千问办公'),
     'qianwen-intl': AgentSchema.description('千问办公国际版'),
-    lingxi: makeAgentSchema(lingxiDefault).description('WPS Lingxi'),
   }).description('按 Agent 的配置（固定分组，键就是 agentId）。'),
 })
 
@@ -605,12 +585,7 @@ export function resolveAgentConfig(
     // （骨架默认关，免得用户看到一个永远报「未实现」的分组）。
     enabled: boolOf(input?.enabled, registryHas && DEFAULT_VISIBLE_AGENTS.includes(agentId)),
     visible: boolOf(input?.visible, DEFAULT_VISIBLE_AGENTS.includes(agentId)),
-    // `exposeModels` 与 `enabled`/`visible` 的默认口径**不同**：它是「要不要往
-    // 模型选择器上报」，而除灵犀外的平台都该默认上报。所以这里不能复用
-    // `DEFAULT_VISIBLE_AGENTS.includes(agentId)` —— 那样会顺手把第三方适配器
-    // （不在那份清单里）也默认关掉，账号门测试里的 `freechan`/`needacct` 就是
-    // 这么被误伤的。
-    exposeModels: boolOf(input?.exposeModels, agentId === 'lingxi' ? lingxiDefault : true),
+    exposeModels: boolOf(input?.exposeModels, true),
     labelWithAgent: boolOf(input?.labelWithAgent, true),
     models: {
       mode: (['free', 'selected', 'all'] as const).includes(
