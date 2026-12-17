@@ -111,10 +111,29 @@ export interface DshModelInfo {
  * DSH 0.2.1 起 `LlmAdapter` 多了 `imageRequestTarget()`，token meter 与
  * 截图类调用方会同步问一次。宿主用的是鸭子类型，缺这个方法不会在装载期报错，
  * 只会在**真正调用时**抛 `is not a function`（压缩对话就是这么崩的）。
+ *
+ * ⚠️ **字段名在 DSH v0.2.2-rc.5 改过，这是 0.3.0 上「发了图模型看不见」的根因。**
+ *
+ * 旧形状只有 `maxBytes`；新版把它拆成硬上限 `maxImageBytes` 与软目标
+ * `imageTargetBytes`（见宿主升级指南 `v0.2.2-rc.5/pi-image-resize-defaults`）。
+ * 宿主的 `validateTarget()` 会逐个 `checkedInteger()` 校验新字段，拿到 `undefined`
+ * 直接抛 `INVALID_ATTACHMENT_REF: Image request maxImageBytes must be a positive integer.`
+ *
+ * 插件这边把它包在 `try/catch` 里当「读图失败就降级成纯文本」，于是**不报错、
+ * 不提示，图静默消失** —— 模型只能看到一句文字，UI 上图片却好端端挂着。
+ * 所有走本适配器的平台（千问两区、WorkBuddy 两区、OpenCode…）同时命中。
+ *
+ * 所以三个字段**都写**：新版读前两个，旧版读最后一个。多给的键宿主不校验，
+ * 也不会进请求缓存指纹（`requestImageVariantId` 只取 width/height/两个字节字段）。
  */
 export interface DshImageRequestTarget {
   width: number
   height: number
+  /** 编码后字节**硬上限**；成功结果永不超它（DSH ≥ 0.2.2-rc.5）。 */
+  maxImageBytes: number
+  /** 编码字节**软目标**，不得大于 `maxImageBytes`；只超它不降分辨率（DSH ≥ 0.2.2-rc.5）。 */
+  imageTargetBytes: number
+  /** 旧版宿主的唯一字节字段（DSH < 0.2.2-rc.5）。仅向后兼容。 */
   maxBytes: number
 }
 
@@ -1220,6 +1239,10 @@ function countImageBlocks(options: DshGenerateOptions): number {
  *
  * 宿主拿这个值去 `readImageRequest(ref, target)` 真的会按它压缩，所以这里是
  * 全链路唯一该做尺寸决策的地方（`imageRequestTarget()` 与解析图片时共用）。
+ *
+ * 三个字节字段都要给，理由见 `DshImageRequestTarget` 的注释：新版宿主只认
+ * `maxImageBytes` / `imageTargetBytes`，旧版只认 `maxBytes`。少给新版那两个
+ * 会让 `validateTarget()` 抛错，而调用方的 `catch` 会把错误吞掉、图片静默丢失。
  */
 export function requestImageTarget(image: DshImageRef): DshImageRequestTarget {
   const width = Number.isFinite(image.width) && image.width > 0 ? image.width : 1
@@ -1227,10 +1250,14 @@ export function requestImageTarget(image: DshImageRef): DshImageRequestTarget {
   const longEdge = Math.max(width, height)
   const scale = longEdge > MAX_REQUEST_IMAGE_EDGE ? MAX_REQUEST_IMAGE_EDGE / longEdge : 1
   const bytes = Number.isFinite(image.bytes) && image.bytes > 0 ? image.bytes : MAX_REQUEST_IMAGE_BYTES
+  const byteLimit = Math.min(Math.round(bytes), MAX_REQUEST_IMAGE_BYTES)
   return {
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale)),
-    maxBytes: Math.min(Math.round(bytes), MAX_REQUEST_IMAGE_BYTES),
+    maxImageBytes: byteLimit,
+    // 软目标与硬上限同值：本网关不想让宿主为了「压到软目标」再降一次分辨率。
+    imageTargetBytes: byteLimit,
+    maxBytes: byteLimit,
   }
 }
 

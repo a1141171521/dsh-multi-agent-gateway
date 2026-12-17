@@ -1,5 +1,27 @@
 # 中转故障规则记录
 
+## 2026-12-17 · 全平台图片失效：`ImageRequestTarget` 字段在 DSH 0.3.0 改名，图片被静默丢弃
+
+**症状**：DSH 升级到 0.3.0 后，所有经本网关的平台（千问办公两区、WorkBuddy 两区、OpenCode 等）**发给模型的图片全部看不见**。界面上图片好端端挂着、请求也确实发出去了、token 也照常计费，但模型只看到一句纯文字，完全不知道有图。用户与插件侧都没有任何报错——没有红色横幅、没有失败日志、模型也不会说「我看不到图」。
+
+**根因**：DSH v0.2.2-rc.5 把 `ImageRequestTarget.maxBytes` 拆成了两个字段——硬上限 `maxImageBytes` 与软目标 `imageTargetBytes`（升级指南 `v0.2.2-rc.5/pi-image-resize-defaults`）。本插件 `requestImageTarget()` 当时仍只返回旧的 `maxBytes`。宿主的 `validateTarget()` 会对新字段逐个 `checkedInteger()` 校验，拿到 `undefined` 立刻抛：
+
+```
+INVALID_ATTACHMENT_REF: Image request maxImageBytes must be a positive integer.
+```
+
+而本插件 `src/llm/adapter.ts` 的 `imageResolver` 把它包在 `try/catch` 里，按「单张图读失败就降级成纯文本、不让整轮对话失败」的既有设计**吞掉了这个错误**——只写一条 `deps.log.warn`，UI 上完全不可见。于是错误被消化成了「安静地少发一张图」。
+
+**为什么之前没暴露**：0.2.x 时代 `maxBytes` 是正确的字段名，整条链路通。0.3.0 的破坏性改动只在新版宿主校验时才触发，而插件的 `engines.dsh` 声明是 `>=0.1.5-rc.1`，装载期不做任何字段形状检查（宿主是鸭子类型，`registerAdapter()` 只校验 `providerInfo()`）。所以升级不会拒绝插件，只会让图片静静地消失。
+
+**修法**：`DshImageRequestTarget` 同时给出三个字节字段——`maxImageBytes` / `imageTargetBytes`（新版读）与 `maxBytes`（旧版读，向后兼容）。软目标与硬上限取同值，避免宿主为了压到软目标再降一次分辨率。多给的键宿主不校验，也不进请求缓存指纹（`requestImageVariantId` 只取 width / height / 两个字节字段）。
+
+**检测**：`node --test test/unit.test.mjs`。新增用例直接 import 构建产物，断言三个字段都是正安全整数、`imageTargetBytes <= maxImageBytes`、`maxBytes === maxImageBytes`——把字段名锁死，任何一次重构删掉其一都会红。
+
+**真机验证**：把宿主 0.3.0-rc.3 `dsh-attachment-local` 里原封不动的 `validateTarget()` 抽出来跑本插件的返回值，修复前抛 `INVALID_ATTACHMENT_REF`，修复后三组样本（真实会话截图 1918×1030 / 大图 5 MiB / 小图 800×600）全部通过。
+
+**遗留教训**：`try/catch` 兜底「降级不失败」的地方，必须把降级原因暴露到用户看得见的位置。这次是宿主侧字段改名，下次可能是别的——只写 debug 日志等于把故障藏起来。
+
 ## 2026-12-05 · 千问国际版 DeepSeek：目录能力字段与实测不一致
 
 **症状**：千问办公国际版选中 `DeepSeek-V4.1-Flash` 后，DSH 提示「当前模型不支持图片，请切换支持图片的模型」，图片在发送前就被拦下。

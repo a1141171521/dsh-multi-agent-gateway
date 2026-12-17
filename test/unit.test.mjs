@@ -4418,6 +4418,8 @@ test('图片尺寸：长边压到 1568、单张压到 1 MiB，小图不放大', 
   assert.deepEqual(adapter.imageRequestTarget('multiagent-opencode', 'opencode/auto', small), {
     width: 800,
     height: 600,
+    maxImageBytes: 120000,
+    imageTargetBytes: 120000,
     maxBytes: 120000,
   })
 
@@ -4426,8 +4428,28 @@ test('图片尺寸：长边压到 1568、单张压到 1 MiB，小图不放大', 
   assert.deepEqual(adapter.imageRequestTarget('multiagent-opencode', 'opencode/auto', huge), {
     width: 1568,
     height: 784,
+    maxImageBytes: 1024 * 1024,
+    imageTargetBytes: 1024 * 1024,
     maxBytes: 1024 * 1024,
   })
+})
+
+test('图片尺寸：target 三个字节字段齐全且自洽 —— DSH 0.3.0 只认 maxImageBytes', async () => {
+  // 回归背景：v0.2.2-rc.5 把 `maxBytes` 拆成 `maxImageBytes` + `imageTargetBytes`。
+  // 少给这两个键时，宿主的 `validateTarget()` 抛 INVALID_ATTACHMENT_REF，
+  // 而 `imageResolver` 的 catch 会把它降级成「只发文本」——图片静默消失，
+  // 不发任何日志到 UI。所以这里锁死字段名，别让任何一次重构再把它删掉。
+  const { requestImageTarget } = await import('../lib/llm/adapter.js')
+  const target = requestImageTarget({ attachmentId: 'sha256:cccc', width: 1918, height: 1030, bytes: 134502 })
+
+  for (const field of ['width', 'height', 'maxImageBytes', 'imageTargetBytes', 'maxBytes']) {
+    assert.equal(typeof target[field], 'number', `${field} 必须是数字`)
+    assert.ok(Number.isSafeInteger(target[field]) && target[field] > 0, `${field} 必须是正整数`)
+  }
+  // 宿主硬性断言：软目标不得大于硬上限。
+  assert.ok(target.imageTargetBytes <= target.maxImageBytes)
+  // 旧字段仍要与新硬上限同值，老宿主才拿得到同一套限制。
+  assert.equal(target.maxBytes, target.maxImageBytes)
 })
 
 test('图片块：有解析器时转成 image_url data URI，文字与顺序都保留', async () => {
