@@ -186,24 +186,37 @@ const shots = [
 ]
 
 /**
- * 两套 token 值（真实主题的 14 个 token，浅色 / 深色各一份）。
+ * 两套 token 值，浅色 / 深色各一份。
  *
- * 深色这套是**近似值**：宿主真实值取不到，但它能暴露「只在浅色下成立」的写法
- * （写死的浅底、深色文字、只有一边能看的 color-mix）。
+ * ⚠️ 这些是**从宿主 app.asar 抄出来的真值**，不是估的。出处：
+ * `@deepseek-ai/dsh-client-ui-theme/lib/client.js` 里的 light / dark 两块
+ * `--dsw-alias-*` 定义（`design-platform.css` 同源）。
+ *
+ * 以前这里是「近似值」，注释还写着「宿主真实值取不到」——结果 `brand-primary`
+ * 被猜成品牌蓝（#1668dc / #4c8dff），而宿主真正的是**反相中性色**：
+ * 浅色 #0f1115、深色 #f9fafb。于是预览里勾选框恒为「蓝底白勾」，
+ * 真机深色主题却是「白底白勾」——预览这个唯一能看见样式的地方恰好盖住了缺陷。
+ *
+ * 改这里之前请先核实真值，不要凭观感调色。
  */
 const PALETTE = {
-  light: `--dsw-alias-bg-base:#f5f6f8; --dsw-alias-bg-layer-1:#fff; --dsw-alias-bg-layer-2:#f7f8fa;
-    --dsw-alias-bg-overlay:rgba(17,20,26,.46); --dsw-alias-border-l1:#e3e5ea; --dsw-alias-border-l2:#eef0f3;
-    --dsw-alias-brand-primary:#1668dc; --dsw-alias-label-primary:#1d2129; --dsw-alias-label-secondary:#86909c;
-    --dsw-alias-state-error-primary:#d93026; --dsw-alias-state-idle-primary:#a9aeb8;
-    --dsw-alias-state-success-primary:#00a05a; --dsw-alias-state-warn-primary:#d25f00;
-    --dsw-alias-specific-sidebar-fill:#eef2f7;`,
-  dark: `--dsw-alias-bg-base:#16181d; --dsw-alias-bg-layer-1:#1d2027; --dsw-alias-bg-layer-2:#242830;
-    --dsw-alias-bg-overlay:rgba(0,0,0,.62); --dsw-alias-border-l1:#2e333c; --dsw-alias-border-l2:#3a4049;
-    --dsw-alias-brand-primary:#4c8dff; --dsw-alias-label-primary:#e8eaee; --dsw-alias-label-secondary:#9aa2ae;
-    --dsw-alias-state-error-primary:#ff6b5e; --dsw-alias-state-idle-primary:#6b7280;
-    --dsw-alias-state-success-primary:#3ecf8e; --dsw-alias-state-warn-primary:#f0a34a;
-    --dsw-alias-specific-sidebar-fill:#1a1d23;`,
+  // bluish-00 #fff / bluish-950 #151517 / bluish-1000 #0f1115 / bluish-700 #61666b
+  light: `--dsw-alias-bg-base:#fff; --dsw-alias-bg-layer-1:#fff; --dsw-alias-bg-layer-2:#fff;
+    --dsw-alias-bg-overlay:rgba(15,17,21,.46); --dsw-alias-border-l1:#0000000a; --dsw-alias-border-l2:#0000001a;
+    --dsw-alias-brand-primary:#0f1115; --dsw-alias-label-primary:#0f1115; --dsw-alias-label-secondary:#61666b;
+    --dsw-alias-label-primary-foreground:#fff; --dsw-alias-label-on-color:#fff; --dsw-alias-switch-thumb:#fff;
+    --dsw-alias-state-error-primary:#ec1313; --dsw-alias-state-idle-primary:#d4d4d4;
+    --dsw-alias-state-success-primary:#22c55e; --dsw-alias-state-warn-primary:#f59e0b;
+    --dsw-alias-specific-sidebar-fill:#f9fafb;`,
+  // bluish-875 #232324 / bluish-850 #2c2c2e / bluish-50 #f9fafb / bluish-1000 #0f1115
+  // bluish-400 #adb2b8 / bluish-300 #cfd3d6（开关滑块深色取 bluish-400）
+  dark: `--dsw-alias-bg-base:#151517; --dsw-alias-bg-layer-1:#232324; --dsw-alias-bg-layer-2:#2c2c2e;
+    --dsw-alias-bg-overlay:rgba(0,0,0,.62); --dsw-alias-border-l1:#ffffff0f; --dsw-alias-border-l2:#ffffff1f;
+    --dsw-alias-brand-primary:#f9fafb; --dsw-alias-label-primary:#f9fafb; --dsw-alias-label-secondary:#cfd3d6;
+    --dsw-alias-label-primary-foreground:#0f1115; --dsw-alias-label-on-color:#fff; --dsw-alias-switch-thumb:#adb2b8;
+    --dsw-alias-state-error-primary:#f25a5a; --dsw-alias-state-idle-primary:#545557;
+    --dsw-alias-state-success-primary:#22c55e; --dsw-alias-state-warn-primary:#f59e0b;
+    --dsw-alias-specific-sidebar-fill:#1b1b1c;`,
 }
 
 for (const [name, page, platform, width] of shots) {

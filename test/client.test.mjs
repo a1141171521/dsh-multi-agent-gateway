@@ -1107,6 +1107,77 @@ test('样式真的会被注入到页面（没注入 = 界面退化成白板）',
   assert.ok(fresh.CSS.length > 500, 'CSS 导出为空')
 })
 
+// ───────────── 硬编码颜色（用户报「深色模式下勾选了看不出是勾上」）─────────────
+
+/**
+ * `--dsw-alias-brand-primary` 是**反相 token**：
+ *   浅色主题 → bluish-1000（近黑 #0f1115）
+ *   深色主题 → bluish-50  （近白 #f9fafb）
+ *
+ * 所以「以 brand-primary 为底色，再写死一个白色前景」在浅色主题下是对的，
+ * 到深色主题就变成白底白勾/白底白字 —— 实测对比度 **1.05:1**，
+ * 用户看到的是「勾选框变成了一个纯白方块，没有勾」。
+ *
+ * 正确做法和 DSH 自己的 `Checkbox.module.css` 一致：
+ *   底色 background 用 brand-primary，
+ *   前景颜色用 label-primary-foreground（跟着主题一起反相）。
+ *
+ * 这条测试的价值在于：CSS 里的错误只有**用户切到深色主题**才会暴露，
+ * 浅色下全对、构建和类型检查也全绿。只能靠静态断言拦住。
+ */
+test('深色主题下勾选/按钮前景不能写死白色（brand-primary 是反相 token）', () => {
+  const { CSS } = loadClientBundle({})
+  assert.equal(typeof CSS, 'string', 'CSS 导出应该是拼好的字符串')
+
+  /** 取某条选择器的规则体（`{` 与 `}` 之间）。 */
+  const ruleBody = (selector) => {
+    const at = CSS.indexOf(`${selector}{`)
+    assert.notEqual(at, -1, `样式里找不到 ${selector}`)
+    const open = at + selector.length
+    const close = CSS.indexOf('}', open)
+    return CSS.slice(open + 1, close)
+  }
+
+  // ① 反相 token 上的前景一律不许是字面色值。
+  //    把这些选择器钉住：以后谁再写 `color:#fff` / `border:2px solid #fff`
+  //    都会在这里挂掉，而不是等用户报「深色下看不见」。
+  for (const selector of [
+    '.mag-check:checked::after', // 勾本身（用户报的就是这个）
+    '.mag-btn-primary', // 主按钮文字
+  ]) {
+    const body = ruleBody(selector)
+    const hexes = body.match(/#[0-9a-fA-F]{3,8}\b/g) ?? []
+    assert.deepEqual(
+      hexes,
+      [],
+      `${selector} 里出现了写死的色值 ${hexes.join('/')} —— brand-primary 在深色主题下是近白色，` +
+        '写死白色前景会变成白底白勾/白字（对比度 1.05:1，等于看不见）',
+    )
+    assert.match(
+      body,
+      /var\(--dsw-alias-(label-primary-foreground|label-on-color)\)/,
+      `${selector} 的前景必须用 label-primary-foreground（或 label-on-color），不能是字面色值`,
+    )
+  }
+
+  // ② 开关滑块用 DSH 专为它准备的 token：浅色纯白、深色 bluish-400。
+  assert.match(
+    ruleBody('.mag-switch::after'),
+    /var\(--dsw-alias-switch-thumb\)/,
+    '开关滑块要用 --dsw-alias-switch-thumb（深色主题下纯白会过亮），不要写死 #fff',
+  )
+
+  // ③ 整份 CSS 的**代码部分**不许有任何写死的十六进制色值。
+  //    注释里出现色值是为了解释这条约束，所以先把注释整段剥掉再看。
+  const withoutComments = CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+  const offenders = withoutComments.match(/#[0-9a-fA-F]{3,8}\b/g) ?? []
+  assert.deepEqual(
+    offenders,
+    [],
+    `client/client.js 的 CSS 里又出现了写死的色值（应该全部走 design token）：${offenders.join('/')}`,
+  )
+})
+
 // ───────────────────── 任务页开关（用户报「按钮不生效」）─────────────────────
 
 /**

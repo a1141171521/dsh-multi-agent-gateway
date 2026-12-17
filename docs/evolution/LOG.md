@@ -1,5 +1,36 @@
 # 中转故障规则记录
 
+## 2026-12-17 · 深色主题下勾选框「选中后变成白方块」：`brand-primary` 是反相 token，前景却写死白色
+
+**症状**：DSH 切到深色主题后，本插件设置页里的复选框勾上就**看不出勾**——整个框变成一个纯白方块，界面上没有任何「已选中」的视觉反馈。用户只能靠再点一次来猜当前状态。浅色主题下完全正常。
+
+**根因**：`--dsw-alias-brand-primary` 在 DSH 里是**反相** token，不是品牌蓝：
+
+| 主题 | `--dsw-alias-brand-primary` | 实际色值 |
+|---|---|---|
+| 浅色 | `bluish-1000` | `#0f1115`（近黑） |
+| 深色 | `bluish-50` | `#f9fafb`（近白） |
+
+`.mag-check:checked` 用 `brand-primary` 当背景（浅色深底、深色白底），而勾本身写死 `border:2px solid #fff`。浅色下是「深底白勾」，正好；深色下变成「白底白勾」，实测对比度 **1.05:1**（WCAG 对图形元素的下限是 3:1），等于看不见。
+
+同一根因还命中 `.mag-btn-primary`（主按钮 `color:#fff` → 深色下白底白字）。用户只报了复选框，因为主按钮在深色下整块糊成白色更不容易被注意到。
+
+**为什么之前没发现**：本地预览（`scripts/preview.mjs`）的 `PALETTE` 把 token 值写成了**猜的近似值**，注释还写着「宿主真实值取不到」——它把 `brand-primary` 猜成品牌蓝 `#1668dc` / `#4c8dff`。于是预览里永远是「蓝底白勾」，两种主题都好看；真机因为 `brand-primary` 是中性反相色才露馅。**预览是唯一能看见样式的地方，它恰好把缺陷盖住了。**
+
+**修法**：前景改用跟着主题一起反相的 `--dsw-alias-label-primary-foreground`（浅色白、深色 `#0f1115`），与 DSH 自己的 `Checkbox.module.css` 一致（背景 `button-primary-fill` + 勾 `label-primary-foreground`）。顺带三处：
+
+- `.mag-btn-primary` 文字 → `label-primary-foreground`；
+- `.mag-switch::after` 滑块 → `--dsw-alias-switch-thumb`（DSH 专为此定义：浅色纯白、深色 `bluish-400`，README 明说「避免纯白在暗色下过亮」）；
+- `.mag-step-n` done 态 → `label-on-color`（绿底两主题同值，仅为语义化）。
+
+同时把 `scripts/preview.mjs` 的 `PALETTE` 换成**从 `dsh-client-ui-theme/lib/client.js` 抄出的真值**，并补齐之前漏定义的 3 个 token（`label-primary-foreground` / `label-on-color` / `switch-thumb`）——缺 token 时 CSS 会静默失效，预览又是一处「看着没事」。
+
+**检测**：`node --test test/client.test.mjs`。新增用例做三件事：钉死 `.mag-check:checked::after` 与 `.mag-btn-primary` 的规则体里**不许出现任何十六进制色值**、必须含 `label-primary-foreground`；开关必须用 `switch-thumb`；整份 CSS 剥掉注释后不许有任何写死色值。反向验证过——把勾改回 `#fff` 测试立刻红。
+
+**真机验证**：用真实 token 渲染深浅两套面板截图 + 读 `getComputedStyle(el,'::after')`：修复前深色 `background:#f9fafb` / `border-color:#fff`，修复后 `border-color:#0f1115`；浅色两种写法都是 `#fff`，无回归。
+
+**遗留教训**：**预览里的 token 值必须是真值，不能是近似值。** 近似值不只不帮忙，还会主动掩盖「只在某个主题下成立」的写法——它给了一个虚假的通过信号。取真值的路径：解 `app.asar` → `@deepseek-ai/dsh-client-ui-theme/lib/client.js` 的 light / dark 两块。
+
 ## 2026-12-17 · 全平台图片失效：`ImageRequestTarget` 字段在 DSH 0.3.0 改名，图片被静默丢弃
 
 **症状**：DSH 升级到 0.3.0 后，所有经本网关的平台（千问办公两区、WorkBuddy 两区、OpenCode 等）**发给模型的图片全部看不见**。界面上图片好端端挂着、请求也确实发出去了、token 也照常计费，但模型只看到一句纯文字，完全不知道有图。用户与插件侧都没有任何报错——没有红色横幅、没有失败日志、模型也不会说「我看不到图」。
