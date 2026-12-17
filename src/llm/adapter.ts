@@ -27,6 +27,7 @@
  *      所以「未启用的 Agent」干脆不注册那条路由，而不是注册一个空 adapter。
  */
 
+import { isUint8Array } from 'node:util/types'
 import { formatMultiplier } from '../core/types.js'
 import {
   CANONICAL_REASONING_EFFORTS,
@@ -35,7 +36,18 @@ import {
   reasoningEffortsForDeclared,
   translateReasoningEffort,
 } from '../core/reasoning.js'
-import type { AccountRecord, AdapterContext, AgentAdapter, ErrorKind, ModelMeta, TokenUsage } from '../core/types.js'
+import type {
+  AccountRecord,
+  AdapterAttachmentStore,
+  AdapterImageRef,
+  AdapterImageRequestTarget,
+  AdapterImageVersion,
+  AdapterContext,
+  AgentAdapter,
+  ErrorKind,
+  ModelMeta,
+  TokenUsage,
+} from '../core/types.js'
 import { computeTps } from '../core/request-log.js'
 import type { RequestLogEntry } from '../core/request-log.js'
 import type { AccountManager } from '../core/accounts.js'
@@ -112,19 +124,13 @@ export interface DshModelInfo {
  * 截图类调用方会同步问一次。宿主用的是鸭子类型，缺这个方法不会在装载期报错，
  * 只会在**真正调用时**抛 `is not a function`（压缩对话就是这么崩的）。
  */
-export interface DshImageRequestTarget {
-  width: number
-  height: number
-  maxBytes: number
-}
+export interface DshImageRequestTarget extends AdapterImageRequestTarget {}
 
 /** `ImageAttachmentRef`（只声明这里读的四个字段）。 */
-export interface DshImageRef {
-  attachmentId?: string
+export interface DshImageRef extends AdapterImageRef {
   width: number
   height: number
   bytes: number
-  [key: string]: unknown
 }
 
 /**
@@ -158,26 +164,18 @@ export interface DshImageRequestPricing {
  * 只声明用得到的字段：`data` 是**已经按 target 压过**的编码字节，
  * `mediaType` 是压缩后的真实 MIME（可能从 png 变成 jpeg）。
  */
-export interface DshImageVersion {
-  data: Uint8Array
-  mediaType: string
-  width?: number
-  height?: number
-}
+export interface DshImageVersion extends AdapterImageVersion {}
 
 /**
  * 宿主的附件服务（`ctx.get('attachments')`）。
  *
  * **只声明一个方法**：本插件不存附件、不列附件，只在发请求前把 `ImageBlock`
  * 里的 `attachmentId` 换成真正的字节。少声明就不会因为宿主加方法而被动崩掉。
+ *
+ * 形状与 `core/types.ts` 的 `AdapterAttachmentStore` 一致 —— 那边给
+ * **不经过本文件序列化层**的适配器（灵犀走 app-server）用。
  */
-export interface DshAttachmentStore {
-  readImageRequest(
-    ref: DshImageRef,
-    target: DshImageRequestTarget,
-    signal?: AbortSignal,
-  ): Promise<DshImageVersion | undefined>
-}
+export interface DshAttachmentStore extends AdapterAttachmentStore {}
 
 /** `LlmResolvedModelInfo`。 */
 export interface DshResolvedModelInfo extends DshModelInfo {
@@ -252,7 +250,8 @@ export interface LlmAdapterDeps {
   /**
    * 取宿主的**附件服务**（`ctx.get('attachments')`）。
    *
-   * 可选：拿不到时图片块按老行为丢弃（只发文本），插件其余功能一个字节都不变。
+   * 可选：没有图片输入时不影响普通文本对话；有图片输入但服务缺失时显式报错，
+   * 避免静默丢图后让用户误以为上游模型看到了图片。
    * 做成**取值函数**而不是直接传服务实例 —— 注册路由时附件服务可能还没挂好，
    * 而且宿主重启/热重载后实例会换。
    */
@@ -332,15 +331,41 @@ export function createLlmAdapter(deps: LlmAdapterDeps): {
 
   const info = (provider: string): DshProviderInfo => ({ id: provider, name: displayNameOf() })
 
-  /** 从模型元数据里挑出与 DSH 路由 id 对应的那一条。 */
+  /**
+   * 从模型元数据里挑出与 DSH 路由 id 对应的那一条。
+   *
+   * ⚠️ **先查「暴露给选择器」的列表，落空再查完整目录。**
+   *
+   * 只查暴露列表会踩一个很隐蔽的坑（2026-12-17 真机定位）：用户把
+   * `models.mode` 设成 `selected` 时，暴露列表只含勾选的模型；而**请求路径上**
+   * 一旦这条链路没走通（勾选还没落到新配置、目录尚未拉过、热更新中间态），
+   * `find()` 就返回 `undefined`，`resolve()` 于是退化成一个只有 id/name 的
+   * 空壳 —— 里面**没有 `reasoning`**。
+   *
+   * 宿主的 `resolveCallWithInfo()` 见到 `reasoning === undefined` 就直接抛
+   * `does not support reasoning effort "..."`，于是出现「模型明明列在目录里、
+   * 界面也选得中，却报不支持某个档位」。默认档位是 `max` 时每轮都失败。
+   *
+   * 所以兜底必须查**完整目录**（`modelsOf` 而不是 `exposedModelsOf`）：
+   * 「能不能上报到选择器」与「这个模型有哪些能力」是两件事，前者不该
+   * 影响后者。
+   */
   const find = async (encoded: string): Promise<{ meta: ModelMeta; upstreamId: string } | undefined> => {
     const decoded = decodeModelId(encoded)
-    const list = await models()
-    const meta = list.find(
-      (item) => item.id === decoded.upstreamId || encodeModelId(item.agentId, item.id) === encoded,
-    )
-    if (meta === undefined) return undefined
-    return { meta, upstreamId: meta.id }
+    const matches = (item: ModelMeta): boolean =>
+      item.id === decoded.upstreamId || encodeModelId(item.agentId, item.id) === encoded
+    const exposed = await models()
+    const hit = exposed.find(matches)
+    if (hit !== undefined) return { meta: hit, upstreamId: hit.id }
+    // 暴露列表没命中：完整目录里再找一次（能力声明不能受「上报策略」影响）。
+    try {
+      const all = await deps.modelsOf(agentId)
+      const full = all.find(matches)
+      if (full !== undefined) return { meta: full, upstreamId: full.id }
+    } catch {
+      // 目录拉取失败就维持「没找到」，由调用方决定怎么退化。
+    }
+    return undefined
   }
 
   const resolve = async (provider: string, model: string, _signal?: AbortSignal): Promise<DshResolvedModelInfo> => {
@@ -397,6 +422,13 @@ export function createLlmAdapter(deps: LlmAdapterDeps): {
 
   /** 把上游的归一化事件翻成 DSH 的 `StreamChunk`。 */
   async function* pump(options: DshGenerateOptions, signal: AbortSignal): AsyncIterable<DshStreamChunk> {
+    if (signal.aborted) {
+      yield {
+        type: 'finish',
+        reason: { kind: 'aborted', failure: { message: 'Request aborted.', code: 'ABORTED' } satisfies DshFailure },
+      }
+      return
+    }
     const decoded = decodeModelId(options.model)
     const targetAgent = decoded.agentId === '' ? agentId : decoded.agentId
     const upstreamModel = decoded.upstreamId
@@ -409,6 +441,16 @@ export function createLlmAdapter(deps: LlmAdapterDeps): {
           kind: 'error',
           failure: { message: `「${displayNameOf()}」适配器未装载`, code: 'NO_ADAPTER' } satisfies DshFailure,
         },
+      }
+      return
+    }
+
+    if (adapter.implemented === false || adapter.capabilities?.chat === false) {
+      yield {
+        type: 'finish',
+        reason: { kind: 'error', failure: {
+          code: 'UNSUPPORTED', message: adapter.capabilities?.notes?.chat ?? 'Chat is unavailable.',
+        } satisfies DshFailure },
       }
       return
     }
@@ -534,45 +576,93 @@ export function createLlmAdapter(deps: LlmAdapterDeps): {
 
     // ── 图片：把 `ImageBlock` 换成真正的 data URI ──────────────────────────
     //
-    // 只对**声明了视觉能力**的模型解析：没声明的模型即使收到图片块也发不出去
-    // （上游会 400），继续按纯文本发，行为与 0.3.4 一致。
-    //
-    // 附件服务可能还没挂（headless / 精简 profile），拿不到就退化成只发文本 ——
-    // 图片发不出去是降级，不该让整轮对话失败。
+    // 有图片输入时必须确认模型能力并成功读取每个附件。否则中止本轮，不能把
+    // 图片静默删掉后只发送文本；那会产生「模型已经看过图片」的错误认知。
     const supportsVision =
       Array.isArray(modelMeta?.inputModalities) && modelMeta.inputModalities.includes('image')
-    const attachments = deps.resolveAttachments?.()
-    // 丢图时留一条能查的日志：用户报「模型看不见图」时，先看这里说没说为什么。
     const imageCount = countImageBlocks(options)
-    if (imageCount > 0) {
-      if (!supportsVision) {
-        deps.log.debug(`模型 ${upstreamModel} 没声明视觉能力，${imageCount} 张图片按纯文本发送`)
-      } else if (attachments === undefined) {
-        deps.log.warn(`宿主没有提供附件服务（attachments），${imageCount} 张图片按纯文本发送`)
+    if (imageCount > 0 && !supportsVision) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            message: `Model ${upstreamModel} has no verified image input capability; the image was not sent.`,
+            code: 'IMAGE_UNSUPPORTED',
+          } satisfies DshFailure,
+        },
       }
+      return
+    }
+    let attachments: DshAttachmentStore | undefined
+    if (imageCount > 0) {
+      try {
+        attachments = deps.resolveAttachments?.()
+      } catch {
+        deps.log.warn('Image attachment service resolution failed')
+      }
+    }
+    if (imageCount > 0 && attachments === undefined) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            message: 'The host image attachment service is unavailable; the image was not sent.',
+            code: 'IMAGE_ATTACHMENT_UNAVAILABLE',
+          } satisfies DshFailure,
+        },
+      }
+      return
     }
     const imageResolver: DshImageResolver | undefined =
       supportsVision && attachments !== undefined
         ? async (ref) => {
-            try {
-              const version = await attachments.readImageRequest(ref, requestImageTarget(ref), signal)
-              if (version === undefined || version.data === undefined) return undefined
-              const base64 = Buffer.from(version.data).toString('base64')
-              return `data:${version.mediaType ?? 'image/png'};base64,${base64}`
-            } catch (error) {
-              deps.log.warn(
-                '读取图片失败，本轮这张图按纯文本发送',
-                error instanceof Error ? error.message : String(error),
-              )
-              return undefined
+            signal.throwIfAborted()
+            const target = requestImageTarget(ref)
+            const version = await attachments.readImageRequest(ref, target, signal)
+            signal.throwIfAborted()
+            if (version === undefined || !isUint8Array(version.data) || version.data.byteLength === 0 ||
+                version.data.byteLength > target.maxImageBytes || !REQUEST_IMAGE_TYPES.has(version.mediaType)) {
+              throw new Error('Invalid image request variant.')
             }
+            const { data, mediaType } = version
+            const base64 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
+            return `data:${mediaType};base64,${base64}`
           }
         : undefined
 
     // DSH 的 messages → OpenAI 兼容 messages（图片在这里被换成 data URI）。
+    let messages: Array<Record<string, unknown>>
+    try {
+      messages = await toOpenAiMessages(options, imageResolver, {
+        requireAllImages: imageCount > 0,
+      })
+      signal.throwIfAborted()
+    } catch {
+      if (signal.aborted) {
+        yield {
+          type: 'finish',
+          reason: { kind: 'aborted', failure: { message: 'Request aborted.', code: 'ABORTED' } satisfies DshFailure },
+        }
+        return
+      }
+      deps.log.warn('Image message serialization failed')
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            message: 'An image attachment could not be serialized; the request was not sent.',
+            code: 'IMAGE_ATTACHMENT_UNAVAILABLE',
+          } satisfies DshFailure,
+        },
+      }
+      return
+    }
     const payload = {
       model: upstreamModel,
-      messages: await toOpenAiMessages(options, imageResolver),
+      messages,
       stream: true,
       ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
       ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
@@ -1203,13 +1293,17 @@ const MAX_REQUEST_IMAGE_EDGE = 1568
  */
 const MAX_REQUEST_IMAGE_BYTES = 1024 * 1024
 
-/** `GenerateOptions.messages` 里有多少个图片块（只给日志用，不算字节）。 */
+// The host can change formats when generating a request variant.
+const REQUEST_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+/** Count image occurrences that still need bytes in the upstream request. */
 function countImageBlocks(options: DshGenerateOptions): number {
   let count = 0
   for (const message of options.messages) {
     if (!Array.isArray(message.content)) continue
     for (const block of message.content) {
-      if ((block as { type?: unknown })?.type === 'image') count += 1
+      const image = block as { type?: unknown; offloaded?: unknown }
+      if (image?.type === 'image' && image.offloaded !== true) count += 1
     }
   }
   return count
@@ -1230,23 +1324,32 @@ export function requestImageTarget(image: DshImageRef): DshImageRequestTarget {
   return {
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale)),
-    maxBytes: Math.min(Math.round(bytes), MAX_REQUEST_IMAGE_BYTES),
+    maxImageBytes: MAX_REQUEST_IMAGE_BYTES,
+    imageTargetBytes: Math.min(Math.round(bytes), MAX_REQUEST_IMAGE_BYTES),
   }
 }
 
-/** 把一张图片块换成 data URI 的回调；返回 `undefined` 表示这张图发不出去（降级成文本）。 */
+/** 把一张图片块换成 data URI 的回调；返回 `undefined` 表示默认序列化会跳过该图。 */
 export type DshImageResolver = (ref: DshImageRef) => Promise<string | undefined>
+
+export interface ToOpenAiMessagesOptions {
+  /** Fail when a non-offloaded image cannot be represented in the outgoing request. */
+  requireAllImages?: boolean
+}
 
 /**
  * DSH 的 `GenerateOptions.messages` → OpenAI 兼容 messages。
  *
  * 图片块（`{type:'image', attachment}`）在给了 `resolveImage` 时转成
  * `{type:'image_url', image_url:{url:'data:<mime>;base64,…'}}`。
- * 以下三种情况**跳过该图**（等价于 0.3.4 及以前的行为，只发文本）：
+ * 默认兼容模式下，以下三种情况**跳过该图**（只发文本）：
  *
- *   1. 没给 `resolveImage`（宿主没有附件服务，或模型没声明视觉能力）；
+ *   1. 没给 `resolveImage`；
  *   2. `offloaded: true`（DSH 已经把它换成占位文本，不该再发）；
  *   3. 解析失败（附件读不到 / 已过期）。
+ *
+ * `requireAllImages: true` 时，非 offloaded 图片缺少解析器、附件引用或 data URI
+ * 会抛错。`createLlmAdapter()` 在有图片输入时启用此模式，阻止请求静默丢图。
  *
  * 纯文本消息仍然产出**字符串** `content`：上游对字符串的兼容性最好，改成数组
  * 只会让那些不认多模态的老接口 400。
@@ -1254,6 +1357,7 @@ export type DshImageResolver = (ref: DshImageRef) => Promise<string | undefined>
 export async function toOpenAiMessages(
   options: DshGenerateOptions,
   resolveImage?: DshImageResolver,
+  serializationOptions: ToOpenAiMessagesOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
   const out: Array<Record<string, unknown>> = []
   if (typeof options.system === 'string' && options.system !== '') {
@@ -1274,11 +1378,49 @@ export async function toOpenAiMessages(
         parts.push({ type: 'text', text: String(block.text) })
         continue
       }
-      if (block?.type !== 'image' || resolveImage === undefined || block.offloaded === true) continue
+      /**
+       * ⚠️ **已经解好的 `image_url` 必须原样带过去。**
+       *
+       * DSH 0.3.0 起，`GenerateOptions.messages` 里出现的是**已完成一次转换**的
+       * 形状：`{ type:'image_url', image_url:{ url:'data:...;base64,...' } }`，
+       * 不再只有 `{ type:'image', attachment }`。
+       *
+       * 旧实现只认后者，于是这种块**被静默跳过** —— 图片不是没往上送，是在
+       * 这一层就被删了，`content` 退化成纯字符串。表现就是「模型说不认识图」。
+       *
+       * 实测（2026-12-16）：单图、纯图、三图 + 文字三种形状全部被降级成字符串。
+       * 这条是**所有适配器共用**的序列化层，所以 WorkBuddy、千问等一并受影响。
+       */
+      if (block?.type === 'image_url') {
+        const holder = block.image_url as Record<string, unknown> | undefined
+        const url = typeof holder?.url === 'string' ? holder.url : ''
+        if (url !== '') {
+          parts.push({ type: 'image_url', image_url: { url } })
+          hasImage = true
+        }
+        continue
+      }
+      if (block?.type !== 'image' || block.offloaded === true) continue
+      if (resolveImage === undefined) {
+        if (serializationOptions.requireAllImages === true) {
+          throw new Error('No image resolver is available for a non-offloaded image.')
+        }
+        continue
+      }
       const ref = block.attachment as DshImageRef | undefined
-      if (ref === undefined || typeof ref !== 'object') continue
+      if (ref === undefined || ref === null || typeof ref !== 'object') {
+        if (serializationOptions.requireAllImages === true) {
+          throw new Error('The image block has no attachment reference.')
+        }
+        continue
+      }
       const url = await resolveImage(ref)
-      if (url === undefined) continue
+      if (url === undefined || url === '') {
+        if (serializationOptions.requireAllImages === true) {
+          throw new Error('The image resolver returned no image data.')
+        }
+        continue
+      }
       parts.push({ type: 'image_url', image_url: { url } })
       hasImage = true
     }

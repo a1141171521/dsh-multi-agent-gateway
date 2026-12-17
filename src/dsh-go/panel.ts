@@ -65,6 +65,7 @@ interface AccountView {
 interface AgentView {
   agentId: string
   name: string
+  implemented?: boolean
   visible?: boolean
   enabled?: boolean
   capabilities?: { accountFree?: boolean } | null
@@ -107,7 +108,7 @@ function visibleAgents(runtime: GatewayRuntime): AgentView[] {
 }
 
 function agentOptions(runtime: GatewayRuntime): AgentOption[] {
-  return visibleAgents(runtime).map((agent) => ({
+  return visibleAgents(runtime).filter(agent => agent.implemented !== false).map((agent) => ({
     label: agent.capabilities?.accountFree === true ? `${agent.name}（免账号）` : agent.name,
     value: agent.agentId,
   }))

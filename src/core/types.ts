@@ -516,6 +516,18 @@ export interface AdapterContext {
    */
   onCredentialsRefreshed?(accountId: string, patch: AccountCredentials): void
   /**
+   * 宿主的附件服务（`ctx.get('attachments')`）。
+   *
+   * 只给**不走 OpenAI 兼容序列化层**的适配器用。`llm/adapter.ts` 的
+   * `toOpenAiMessages()` 会在发请求前把 `ImageBlock` 解成 data URI，所以走那条
+   * 路的适配器拿到的 `messages` 里图片已经是 `{type:'image_url'}`，不需要这个。
+   *
+   * 而灵犀这类**自己组装请求体**（app-server JSON-RPC）的适配器不经过那一层，
+   * 收到的仍是 `{type:'image', attachment}` —— 只有靠这里才能把字节读出来。
+   * 没有它就会出现「消息里有图片块、提示词里有占位符、模型说没收到图」。
+   */
+  attachments?: AdapterAttachmentStore
+  /**
    * 出网实现。缺省 = 全局 `fetch`。
    *
    * 为什么单独留一个口子：**流式转发需要拿到原始 `Response`**（要读 `body` 的字节流），
@@ -523,6 +535,50 @@ export interface AdapterContext {
    * 不必真连网。
    */
   fetch?(url: string, init: RequestInit): Promise<Response>
+}
+
+/**
+ * `ImageAttachmentRef`（只声明读图片要用的四个字段）。
+ *
+ * 与 `llm/adapter.ts` 的 `DshImageRef` 结构一致 —— 那边是 DSH LLM 契约的声明，
+ * 这边是适配器能拿到的最小形状。两处都只做结构化声明，不 import 宿主包。
+ */
+export interface AdapterImageRef {
+  attachmentId?: string
+  width: number
+  height: number
+  bytes: number
+  [key: string]: unknown
+}
+
+/** 一次请求版图片应有的尺寸与字节上限（宿主按它真去压缩）。 */
+export interface AdapterImageRequestTarget {
+  width: number
+  height: number
+  maxImageBytes: number
+  imageTargetBytes: number
+}
+
+/** 附件服务返回的一张图（已按 target 压过，`mediaType` 是压缩后的真实 MIME）。 */
+export interface AdapterImageVersion {
+  data: Uint8Array
+  mediaType: string
+  width?: number
+  height?: number
+}
+
+/**
+ * 宿主的附件服务（`ctx.get('attachments')`）。
+ *
+ * **只声明一个方法**：本插件不存附件、不列附件，只在发请求前把 `ImageBlock`
+ * 里的 `attachmentId` 换成真正的字节。少声明就不会因为宿主加方法而被动崩掉。
+ */
+export interface AdapterAttachmentStore {
+  readImageRequest(
+    ref: AdapterImageRef,
+    target: AdapterImageRequestTarget,
+    signal?: AbortSignal,
+  ): Promise<AdapterImageVersion | undefined>
 }
 
 /** 简易 KV 缓存接口（适配器用来缓存模型列表、倍率等）。 */
@@ -602,6 +658,8 @@ export interface CredentialValidationResult {
 export interface AgentAdapter {
   readonly id: string
   readonly name: string
+  /** Explicitly pending adapters stay out of routing and scheduling. */
+  readonly implemented?: boolean
   /** 静态能力声明（探测结果会覆盖它）。 */
   readonly capabilities: AgentCapabilities
 

@@ -10,6 +10,7 @@ import { TraeAdapter } from './trae.js'
 import { RaccoonAdapter } from './raccoon.js'
 import { QianwenAdapter, QianwenIntlAdapter } from './qianwen.js'
 import { OrcatermAdapter } from './orcaterm.js'
+import { LingxiAdapter } from './lingxi.js'
 import { builtinSkeletons } from './skeletons.js'
 import type { AgentAdapter } from '../core/types.js'
 
@@ -47,6 +48,7 @@ const AGENT_ORDER = [
   'qianwen',
   // 千问办公国际版（2026-11-22 接入）：同一套客户端代码的 global 分支。
   'qianwen-intl',
+  'lingxi',
   // OrcaTerm 于 2026-11-27 接入当天隐藏（工具目录是服务端白名单，插件侧只能对话）：
   // 适配器类保留、可单独实例化，但不进注册表 —— 与 Trae 同一套处理。
 ] as const
@@ -54,11 +56,7 @@ const AGENT_ORDER = [
 /**
  * 全部内置适配器。
  *
- * 对外只有六个平台（Trae / Qoder / Qoder CN 均已下架，不在注册表里）：
- * OpenCode、WorkBuddy（国内 / 国际）、商汤小浣熊、千问办公（国内 / 国际）。
- *
- * 骨架工厂（`builtinSkeletons()`）仍然保留 —— 它是**新增平台时的起点**
- * （`docs/EXTENDING.md` 有流程），只是当前没有平台停在骨架状态。
+ * 灵犀保留注册项，默认隐藏。注册项本身不代表已具备模型服务。
  */
 export function builtinAdapters(): AgentAdapter[] {
   const byId = new Map<string, AgentAdapter>()
@@ -69,6 +67,7 @@ export function builtinAdapters(): AgentAdapter[] {
   byId.set('raccoon', new RaccoonAdapter())
   byId.set('qianwen', new QianwenAdapter())
   byId.set('qianwen-intl', new QianwenIntlAdapter())
+  byId.set('lingxi', new LingxiAdapter())
   byId.set('orcaterm', new OrcatermAdapter())
   for (const skeleton of builtinSkeletons()) {
     if (!IMPLEMENTED_IDS.has(skeleton.id)) byId.set(skeleton.id, skeleton)
@@ -81,6 +80,7 @@ export { TraeAdapter }
 export { RaccoonAdapter }
 export { QianwenAdapter, QianwenIntlAdapter }
 export { OrcatermAdapter }
+export { LingxiAdapter }
 export { parseModelsFromConfig, buddyHeaders, buddyChatHeaders, userAgentFor } from './buddy.js'
 export type { BuddyChatIds, BuddyProduct } from './buddy.js'
 export { BaseAdapter } from './base.js'

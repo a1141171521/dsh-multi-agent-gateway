@@ -1,0 +1,22 @@
+{
+  "source": "Captured from GET /api/public/v1/tasks on a real signed-in account (identifiers redacted).",
+  "name": "tasks-live",
+  "httpStatus": 200,
+  "result": "ok",
+  "v7code": 0,
+  "taskCount": 4,
+  "total_claimed_credits": 0,
+  "tasks": [
+    {
+      "task_key": "daily_check_in",
+      "type": "daily",
+      "title": "每日签到",
+      "reward_amount": 100,
+      "status": "incomplete",
+      "extra": { "consecutive_days": 0, "today_day": 1, "today_reward": 100 }
+    },
+    { "task_key": "try_group_chat", "type": "one_time", "title": "体验一次群聊功能", "reward_amount": 400, "status": "incomplete", "action": "group_chat" },
+    { "task_key": "try_expert_mode", "type": "one_time", "title": "完整体验一次灵犀专家模式", "reward_amount": 200, "status": "claimable", "action": "expert_mode" },
+    { "task_key": "use_lingxi_client", "type": "one_time", "title": "使用灵犀客户端", "reward_amount": 800, "status": "claimable", "action": "download_client" }
+  ]
+}

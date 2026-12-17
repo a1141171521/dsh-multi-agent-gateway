@@ -1,0 +1,35 @@
+{
+  "source": "Reconstructed from the reviewed signed-in desktop plans observation; not a live response and not proof of callable models.",
+  "name": "plans",
+  "httpStatus": 200,
+  "result": "ok",
+  "v7code": 0,
+  "planCount": 2,
+  "modelCount": 3,
+  "models": [
+    {
+      "key": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash",
+      "multiplier": 2,
+      "inputModalities": ["text", "image"],
+      "maxContextTokens": 1048576,
+      "maxInputTokens": 1048576,
+      "maxNewTokens": 8192,
+      "reasoningEfforts": ["low", "high", "max"]
+    },
+    {
+      "key": "deepseek-v4-pro",
+      "name": "DeepSeek V4 Pro",
+      "multiplier": 4,
+      "inputModalities": ["text"],
+      "maxContextTokens": 262144,
+      "maxInputTokens": 262144,
+      "maxNewTokens": 4096,
+      "reasoningEfforts": ["low", "high"]
+    },
+    {
+      "key": "unknown-fields-model",
+      "inputModalities": ["text"]
+    }
+  ]
+}
