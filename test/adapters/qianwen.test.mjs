@@ -105,6 +105,34 @@ for (const Adapter of [QianwenAdapter, QianwenIntlAdapter]) {
   }
 }
 
+test('千问办公：余额与 OAuth 刷新请求允许公共 DNS 备选地址重试', async () => {
+  const calls = []
+  const http = async (url, init) => {
+    calls.push({ url, fallback: init.publicDnsFallback })
+    if (url.endsWith('/api/desktop-sessions')) {
+      return { ok: true, status: 201, kind: 'none', headers: new Headers(), body: MINT_BODY, text: JSON.stringify(MINT_BODY) }
+    }
+    if (url.endsWith('/user/v2/quota')) {
+      return { ok: true, status: 200, kind: 'none', headers: new Headers(), body: { code: 'ok', data: { remaining: 9.5, exceeded: false } }, text: '{}' }
+    }
+    if (url.endsWith('/auth/oauth/token')) {
+      return { ok: true, status: 200, kind: 'none', headers: new Headers(), body: { access_token: 'fixture-native-token', refresh_token: 'fixture-refresh-2', expires_in: 3600 }, text: '{}' }
+    }
+    throw new Error('unexpected ' + url)
+  }
+  const ctx = makeCtx(http, { now: () => Date.now() })
+  const adapter = new QianwenAdapter()
+  const quota = await adapter.getQuota(record({ token: JWT }), ctx)
+  assert.equal(quota.remaining, 9.5)
+  const creds = { token: JWT, refreshToken: 'fixture-refresh', expiresAt: Date.now() - 1, authProtocol: 'native-oauth-iam-business', oauthClientId: 'qwenwork-desktop-app' }
+  const refreshed = await adapter.getCredentials(record(creds), ctx)
+  assert.equal(refreshed.token, 'fixture-native-token')
+  const quotaCall = calls.find((c) => c.url.endsWith('/user/v2/quota'))
+  const refreshCall = calls.find((c) => c.url.endsWith('/auth/oauth/token'))
+  assert.equal(quotaCall.fallback, true)
+  assert.equal(refreshCall.fallback, true)
+})
+
 test('千问办公：模型表与客户端目录一一对齐（13 个 mode，含 price_factor 倍率）', () => {
   assert.equal(QIANWEN_MODELS.length, 13)
   const ids = QIANWEN_MODELS.map((m) => m.id)

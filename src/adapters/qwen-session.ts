@@ -95,6 +95,9 @@ export class QwenSessionRefresh {
           'content-type': native ? 'application/x-www-form-urlencoded' : 'application/json',
         },
         body: requestBody, timeoutMs: 30_000,
+        // 原生 OAuth 刷新走 Web 域（国际版 qwenwork.ai）；该域曾解析到不可达 IP，
+        // 传输层失败时允许换公共 DNS 备选地址重试，不影响其它上游。
+        ...(native ? { publicDnsFallback: true } : {}),
       })
     } catch {
       throw new QwenAuthError('Token rotation outcome is unknown; sign in again before retrying.', 'auth')
@@ -136,7 +139,12 @@ export class QwenSessionRefresh {
       if (init.signal?.aborted) throw new QwenAuthError('Request cancelled.', 'aborted')
       const generation = record.credentials
       const previousToken = generation.token
-      const response = await ctx.http(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${text(current.token)}` } })
+      const response = await ctx.http(url, {
+        ...init,
+        headers: { ...init.headers, authorization: `Bearer ${text(current.token)}` },
+        // 余额等接口在 Web 域；本机 DNS 偶发把域名解析到不可达 IP，允许传输层失败后换公共 DNS 地址重试。
+        publicDnsFallback: true,
+      })
       if (record.credentials !== generation || record.credentials.token !== previousToken) {
         throw new QwenAuthError('Credentials changed during the request; retry with the new session.', 'aborted')
       }

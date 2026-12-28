@@ -80,16 +80,20 @@ WorkBuddy 的 /auth/token?state= 会被每 5 秒问一次，最长问到过期�
 1. 授权完成后 3～5 秒内界面自己变绿；
 2. 过期后停在 expired 而不是无限轮询。
 
-### 7.3 Trae：已下架（2026-11-02）
+### 7.3 Trae：已恢复（2026-12-28）
 
-适配器只做到协议层（模型目录 / 签到 / 余额 / 流式对话都实现过），但**没有实现登录**
-（`beginLogin` / `pollLogin` 缺失），而账号页只能走登录流程 —— 点进去必然
-「获取授权链接失败」（issue #9）。所以已整条下架：`RETIRED_AGENTS` 里登记，
-不注册 provider、设置页不出现、模型选择器没有它的分组。
+2026-11-02（issue #9）因缺少 `beginLogin` / `pollLogin` 整条下架；2026-12-28 已补齐并恢复：
 
-恢复条件：补上 OAuth（回调服务器 + ExchangeToken + GetUserInfo，参考实现
-`trae-oauth.ts` 约 32KB），并且**至少一次真机登录 + 一次真机对话**跑通。
-之后从 `RETIRED_AGENTS` 删掉、加回 `DEFAULT_VISIBLE_AGENTS` 与 `plugin.json`。
+- 登录：`mode: 'local'`，只读本机 Trae 客户端 `storage.json`（内存解密）或 CLI token，按 `uid` 建号；
+- 续期：临近过期（5 分钟内）或真实鉴权失败时刷新一次，新契约 `/trae/api/v3/oauth/ExchangeToken`
+  带 RSA-SHA256 `DeviceProof` 签名，无密钥对或失败回退旧契约；refresh token 轮换落盘；
+- 签到：16 位纯数字设备号（`[10^15, 10^16)`，9074 时轮换代次）；
+- 对话：CN 账号走 `agent-v3`（`create_agent_task`，请求体 AES-256-GCM 加密，SSE 翻译回旧事件流，含工具调用）；
+  非 CN 仍走旧端点。
+
+`trae` 已从 `RETIRED_AGENTS` 移除，`DEFAULT_VISIBLE_AGENTS` / `AGENT_ORDER` / 客户端 `AGENTS` /
+`plugin.json` 四处恢复。真机验证：CN 有效凭据目录 / 余额 / 对话通过；本机客户端旧 token 过期需重新登录后再读。
+sg / solo-sg 的刷新主机与对话未做真机验证（仅静态移植 + 单测），是剩余待办。
 
 ### 7.4 模板预览只有浅色
 

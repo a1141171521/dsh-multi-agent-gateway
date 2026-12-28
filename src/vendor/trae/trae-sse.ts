@@ -174,8 +174,13 @@ export function isRotatableTraeStreamError(code: number): boolean {
  * | 3003 | model service unavailable | `server`（可重试） |
  * | 其它 | —— | `unknown` |
  */
-export function classifyTraeStreamError(code: number): 'quota' | 'rate_limit' | 'bad_request' | 'server' | 'unknown' {
+export function classifyTraeStreamError(code: number): 'auth' | 'quota' | 'rate_limit' | 'bad_request' | 'server' | 'unknown' {
   switch (code) {
+    // ⚠️ `-2` / `-3` 是**本地映射码**，不是 Trae 上游的业务码：
+    // agent-v3 的 HTTP 拒绝里的 authentication 在旧流里没有数字业务码，
+    // 翻译层（`trae-agent-v3.ts`）把它映射成 `-2`，这里认回来。
+    case -2:
+      return 'auth'
     case 1005:
     case 4008:
       return 'quota'
@@ -254,6 +259,10 @@ export class TraeSseConverter {
   private upstreamFinishReason: string | undefined
   /** 是否已收到终止信号（`done` / `error`）。 */
   private ended = false
+  /** 是否已经发过 `finish` 事件（`finish()` 可被调用多次，只发一次）。 */
+  private finishEmitted = false
+  /** 是否已透出过 `error` 事件（出错后不再补 `finish`）。 */
+  private errored = false
 
   /** 完整正文（截至当前已累积的全部文本）。 */
   get text(): string {
@@ -331,7 +340,8 @@ export class TraeSseConverter {
    */
   finish(): StreamEvent[] {
     const events = this.flushEvent()
-    if (!this.ended) {
+    if (!this.finishEmitted && !this.errored) {
+      this.finishEmitted = true
       this.ended = true
       events.push({ type: 'finish', reason: this.upstreamFinishReason ?? 'stop' })
     }
@@ -373,6 +383,7 @@ export class TraeSseConverter {
       }
       case 'error': {
         this.ended = true
+        this.errored = true
         const code = ev.errorCode ?? -1
         const message = ev.errorMessage ?? 'unknown error'
         return [{

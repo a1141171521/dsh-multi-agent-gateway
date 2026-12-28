@@ -1,5 +1,33 @@
 # 中转故障规则记录
 
+## 2026-12-29 · Trae：恢复上架（本机登录态 / 自动续期 / 16 位签到设备号 / CN agent-v3 对话）
+
+**症状**：Trae 于 2026-11-02 因「没有登录流程」被下架（issue #9），用户只能手工粘贴 access token；凭据过期后对话直接 401/403；即便凭据有效，旧对话端点 `llm_utils_chat` 对 2026-12 之后的 CN 账号也返回 `403 {"code":4011,"message":"access_rejected [U002]"}`；签到请求常被上游以 9074 拒绝。
+
+**根因**：`TraeAdapter` 缺 `beginLogin/pollLogin`；账号库里存下的 refresh token 没有消费路径；设备指纹是写死的 macOS 假值，且签到 `X-Device-Id` 用的 15 位派生并非真机形态；旧对话端点已不再对 CN 新账号开放，官方客户端实际走的是 agent-v3 协议。
+
+**修法**：
+
+- **本机登录态（只读）**：解析 Trae 客户端 `storage.json` 里的 `iCubeAuthInfo://icube.cloudide`（AES-128-CBC 密文 + SHA-512 完整性校验，只在内存解密；也支持 CLI 的 `trae-jwt-token`），`beginLogin/pollLogin` 以 `mode:'local'` 接入宿主登录会话，按 `uid` 建号或更新账号；不写回客户端任何文件。
+- **自动续期**：临期（5 分钟内）或真实鉴权失败时刷新一次；新契约 `/trae/api/v3/oauth/ExchangeToken` 带 RSA-SHA256 `DeviceProof` 签名（私钥取自本机 `iCube-dc` 条目），无密钥对或新契约失败时回退旧契约；轮换后的 `RefreshToken` / `RefreshExpireAt` 落盘，同账号并发合并为一次，失败 60 秒冷却。
+- **签到设备号**：改为 `[10^15, 10^16)` 的 16 位纯数字（由设备标识 + 账号 id 派生，9074 时轮换代次），与真机 `iCube-dc` 形态一致。
+- **CN 对话**：改走 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`——请求体 AES-256-GCM 加密，带 `X-Request-Pin` / `X-Requested-At` 等头；响应是自定义 SSE，翻译回旧命名事件流供既有的 `TraeSseConverter` 消费（含工具调用、token 用量、思维链）。非 CN 凭据仍走旧端点。
+- **可见性**：`DEFAULT_VISIBLE_AGENTS` / `AGENT_ORDER` / 客户端 `AGENTS` / `plugin.json` 四处同步恢复。
+
+**证据**：真实 CN 账号实测（未触发刷新）：凭证可用；模型目录 41 条真实模型；余额 499.9564 / 500 credits；签到状态只读接口返回 `enable:true`；`Doubao-Seed-Code` 对话返回 `finish_reason=stop`、正文 `OK`、`usage` 合计 4884 tokens。本机 `storage.json` 里的客户端 token 已于 2026-08-30 过期，v3 与旧契约刷新均被上游 `401`（`Token 无效`，code 20101）拒绝，未轮换、未写回——需在官方客户端重新登录后再读取。sg / solo-sg 的刷新主机与对话未做真机验证（仅静态移植 + 单测）。
+
+**检测**：`node --test test/adapters/trae-local-auth.test.mjs test/adapters/trae-agent-v3.test.mjs test/adapters/trae.test.mjs`；全量 `npm test` host 983/983、client 91/91、冒烟通过。agent-v3 单测覆盖：请求体加密可逆、DeviceProof 验签、`thought` 两种真实形态、只有思维链的流也正常收尾、工具参数在 key 中间断开仍拼成完整 JSON。
+
+## 2026-12-23 · 千问国际版余额：本机 DNS 指向不可达地址导致 HTTP 0
+
+**症状**：千问办公国际版刷新额度报「余额接口失败（HTTP 0）」。当时本机状态文件里两个国际版账号都记录了同样的错误；同期国际版对话（走 api1.qwenwork.ai）仍正常。
+
+**根因**：余额接口在 Web 域 https://qwenwork.ai/user/v2/quota，本机 DNS（路由器 192.168.1.1）当时把 qwenwork.ai 解析到 155.102.113.2 / 163.181.251.2，这两个地址的 TCP 443 都不通（curl 与 fetch 均超时）。同一时刻公共 DNS 返回的地址全部返回 200 与真实余额。属于本机 DNS 缓存/线路问题，不是账号或上游接口故障；插件把底层网络错误折叠成了没有信息量的 HTTP 0。
+
+**修法**：createHttp 新增可选 publicDnsFallback：仅当原生 fetch 传输层失败且调用方显式开启时，用公共 DNS-over-HTTPS（223.5.5.5 / dns.alidns.com / 1.12.12.12）解析 A 记录，再用 node:https 指定 IP 连接并保留原域名的 Host 与 TLS SNI 重试；拿到任何 HTTP 响应（含 5xx）都不触发。千问余额、OAuth 刷新路径开启此开关，其它上游行为不变。HTTP 0 的错误文案改为带底层原因的「余额接口失败（网络错误）：…」。
+
+**检测**：node --test test/core-http-transport.test.mjs test/platform-auth-regressions.test.mjs test/adapters/qianwen.test.mjs。默认路径不查 DoH；备选成功返回 200；HTTP 500 不触发；取消不触发。真机验证：模拟主 fetch 传输层失败后走真实公共 DoH + 真实 HTTPS，两个国际版账号分别拿到 200 与余额 526.7127 / 662.8214；真实本机 fetch 直接请求同样得到 200 与相同余额。
+
 ## 2026-12-17 · 深色主题下勾选框「选中后变成白方块」：`brand-primary` 是反相 token，前景却写死白色
 
 **症状**：DSH 切到深色主题后，本插件设置页里的复选框勾上就**看不出勾**——整个框变成一个纯白方块，界面上没有任何「已选中」的视觉反馈。用户只能靠再点一次来猜当前状态。浅色主题下完全正常。

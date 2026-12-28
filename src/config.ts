@@ -109,7 +109,8 @@ export const AGENT_UPSTREAM_DEFAULTS: Record<string, Record<string, string>> = {
 /** 内置 Agent 的显示名（分组标题）。也用于「配置里没写这个 Agent」时补默认项。 */
 export const AGENT_DISPLAY_NAMES: Record<string, string> = {
   opencode: 'OpenCode',
-  // `trae` 已下架（2026-11-02，issue #9），不再出现在任何对外清单里 —— 见 `RETIRED_AGENTS`。
+  // Trae 已恢复（2026-12-28）：补上了本机登录态读取与自动续期，重新对外露出。
+  trae: 'Trae',
   workbuddy: 'WorkBuddy',
   'workbuddy-intl': 'WorkBuddy International',
   raccoon: '商汤小浣熊',
@@ -121,8 +122,9 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
 /**
  * 这一期**对外露出**的平台。
  *
- * 四个平台**全部真实现**（Trae 已于 2026-11-02 下架，Qoder / Qoder CN 于
- * 2026-11-15 永久隐藏；三者都见 `RETIRED_AGENTS`）。
+ * 七个平台**全部真实现**（Qoder / Qoder CN 于 2026-11-15 永久隐藏；它们见
+ * `RETIRED_AGENTS`）。Trae 曾在 2026-11-02 因缺少登录流程隐藏，2026-12-28
+ * 补上本机登录态读取与自动续期后恢复。
  *
  * ⚠️ 这个数组只影响「**默认值**」—— 用户配置里显式写了 `visible` 就以配置为准。
  * 它与 `adapters/index.ts` 的 `AGENT_ORDER`、`client.js` 的 `AGENTS`、
@@ -132,13 +134,9 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
  */
 export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
   'opencode',
-  // ⚠️ `trae` 曾经只是「不在默认列表」（`visible: false`），但 issue #9 证明那样不够：
-  // `visible` 只是默认值，显式配置能打开，而适配器根本没有 `beginLogin`。
-  // 现在改成 `RETIRED_AGENTS` 硬下架，两处配合才是完整的。
-  //
-  // 注意：这只影响**默认值**。用户若在 `cordis.patch.yml` 里显式写了
-  // `agents.trae.visible: true`，仍然会显示（`visible` 是 volatile 字段，
-  // 显式值优先于这里的默认）—— 那是刻意的，别把显式配置也一起压掉。
+  // Trae（2026-12-28 恢复）：本机登录态读取 + 自动续期已补齐，重新默认露出。
+  // 它曾在 2026-11-02（issue #9）因没有 `beginLogin` 被硬下架，见 `RETIRED_AGENTS`。
+  'trae',
   'workbuddy',
   'workbuddy-intl',
   /**
@@ -157,10 +155,6 @@ export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
  * **已下架 / 永久隐藏**的 Agent：不再产生任何界面入口，哪怕用户配置里写了
  * `visible: true`。
  *
- * - `trae`：适配器代码留着（协议层能跑、目录/对话都实现过），但它**没有实现登录**
- *   （`beginLogin` / `pollLogin` 缺失，见 `src/adapters/trae.ts` 文件头），
- *   而账号页对每个露出的平台都画「登录」按钮 —— 点进去必然是
- *   「获取授权链接失败」，用户没法完成任何操作（issue #9）。
  * - `qoder` / `qoder-cn`：产品决定**永久隐藏**（2026-11-15）。插件对外不再提供
  *   Qoder 入口、不再注册 provider、不再出现在账号页/模型选择器/说明文档里；
  *   适配器源码与单测保留在仓库内部，仅用于历史兼容，不属于对外能力。
@@ -169,10 +163,13 @@ export const DEFAULT_VISIBLE_AGENTS: readonly string[] = [
  *   插件侧只能对话，对 Agent 循环没有用处。适配器与单测保留，恢复时从 `AGENT_ORDER` /
  *   `AgentSchema` / `plugin.json` 三处加回。
  *
+ * （`trae` 已于 2026-12-28 恢复：补上了本机登录态读取 `beginLogin` / `pollLogin`
+ * 与自动续期，因此不再列在这里。）
+ *
  * 所以彻底不露出：不注册 provider、设置页不出现、模型选择器没有它的分组。
  * 将来若要恢复，再从 `DEFAULT_VISIBLE_AGENTS` 与注册表加回来。
  */
-export const RETIRED_AGENTS: readonly string[] = ['trae', 'qoder', 'qoder-cn', 'orcaterm']
+export const RETIRED_AGENTS: readonly string[] = ['qoder', 'qoder-cn', 'orcaterm']
 
 /** 一段定时计划的 schema（签到 / 额度共用）。 */
 const ScheduleSchema = Schema.object({
@@ -351,8 +348,7 @@ const AgentSchema = Schema.object({
     .default(true)
     .volatile()
     .description(
-      '是否在设置页露出这个平台。与「启用」是两件事：隐藏的平台既不注册 provider，也不进模型选择器。' +
-        '这一期只露出 OpenCode / WorkBuddy / WorkBuddy International。',
+      '是否在设置页露出这个平台。与「启用」是两件事：隐藏的平台既不注册 provider，也不进模型选择器。',
     ),
   exposeModels: Schema.boolean()
     .default(true)
@@ -427,7 +423,8 @@ export const Config = Schema.object({
   gateway: GatewaySchema.description('多账号路由与并发。'),
   agents: Schema.object({
     opencode: AgentSchema.description('OpenCode'),
-    // `trae` / `qoder` / `qoder-cn` 已下架（2026-11-15）：schema 里也不再有这些键，
+    trae: AgentSchema.description('Trae'),
+    // `qoder` / `qoder-cn` 已下架（2026-11-15）：schema 里也不再有这些键，
     // 否则设置页仍会渲染出对应按钮。
     workbuddy: AgentSchema.description('WorkBuddy'),
     'workbuddy-intl': AgentSchema.description('WorkBuddy International'),

@@ -47,6 +47,7 @@ import {
   deriveMarketUserId,
   deriveSessionId,
 } from '../../lib/vendor/trae/trae-headers.js'
+import { checkinDeviceIdOf } from '../../lib/vendor/trae/trae-local-auth.js'
 import {
   parseTraeBatchModelList,
   parseTraeModelList,
@@ -1063,7 +1064,8 @@ test('SSE：跨 chunk 的 UTF-8 残字节不能变乱码', async () => {
     fetchImpl: async () => sseResponse(lines, { chunkSize: 1 }),
   })
   const events = []
-  for await (const ev of adapter.requestChatStream({ model: 'glm-5.2', messages: [] }, account(), ctx, new AbortController().signal)) {
+  // 这条覆盖的是旧 SOLO llm_utils_chat 流（非 CN 账号）；CN 账号走 agent-v3。
+  for await (const ev of adapter.requestChatStream({ model: 'glm-5.2', messages: [] }, account({ token: 'FAKE.TOKEN.X', uid: '1234567890', edition: 'sg' }), ctx, new AbortController().signal)) {
     events.push(ev)
   }
   const text = events.filter((e) => e.type === 'text').map((e) => e.text).join('')
@@ -1290,8 +1292,9 @@ test('签到头：确定性派生 + 代次真的参与派生', () => {
   const h = traeCheckinHeaders(credential, 'u1')
   assert.equal(h.Authorization, 'Cloud-IDE-JWT tok')
   assert.equal(h['X-User-Region'], 'CN')
-  assert.equal(h['X-Device-Id'], deriveDeviceId15('u1'))
-  assert.match(h['X-Device-Id'], /^\d{15}$/, '签到设备号是 15 位数字')
+  // 16 位纯数字，由「设备标识 + 账号 id」确定性派生（对齐参考实现 checkinDeviceIdOf）。
+  assert.equal(h['X-Device-Id'], checkinDeviceIdOf(credential.device_id, 'u1'))
+  assert.match(h['X-Device-Id'], /^\d{16}$/, '签到设备号是 16 位数字')
   assert.equal(h['X-Market-User-Id'], deriveMarketUserId('u1'))
   assert.equal(h['Vscode-Sessionid'], deriveSessionId('u1'))
   assert.ok(h['X-Request-Id'].length > 0)
@@ -1303,6 +1306,15 @@ test('签到头：确定性派生 + 代次真的参与派生', () => {
 
   assert.deepEqual(traeCheckinHeaders(credential, 'u1')['X-Device-Id'], h['X-Device-Id'])
   assert.notEqual(traeCheckinHeaders(credential, 'u2')['X-Device-Id'], h['X-Device-Id'])
+  // 设备标识也参与派生：两个账号即使 uid 相同，设备不同也该得到不同设备号。
+  assert.notEqual(
+    traeCheckinHeaders({ ...credential, device_id: 'e'.repeat(32) }, 'u1')['X-Device-Id'],
+    h['X-Device-Id'],
+  )
+  // 连 device_id 都没有时退回旧的 15 位派生，不产生空头。
+  const bareCheckin = traeCheckinHeaders({ access_token: 'tok', refresh_token: '', uid: 'u1', machine_id: '', device_id: '' }, 'u1')
+  assert.equal(bareCheckin['X-Device-Id'], deriveDeviceId15('u1'))
+  assert.match(bareCheckin['X-Device-Id'], /^\d{15}$/)
 
   assert.match(deriveDeviceId15('u1'), /^\d{15}$/)
 })
@@ -1560,8 +1572,9 @@ test('适配器：签到命中 9074——轮换设备号 + 归类 rate_limit（�
   assert.equal(second.ok, false)
   assert.equal(deviceIds.length, 2)
   assert.notEqual(deviceIds[0], deviceIds[1], '命中 9074 后必须换一个签到设备号')
-  assert.match(deviceIds[0], /^\d{15}$/)
-  assert.match(deviceIds[1], /^\d{15}$/)
+  // 真机形态是 16 位纯数字（参考实现 issue #106：15 位 / 32-hex 都会被 9074）。
+  assert.match(deviceIds[0], /^\d{16}$/)
+  assert.match(deviceIds[1], /^\d{16}$/)
 })
 
 test('适配器：签到——缺少 uid 时明确报错，不发必然被拒的请求', async () => {
@@ -1659,7 +1672,8 @@ test('适配器：对话——空响应如实报可重试，而不是回复为�
     fetchImpl: async () => sseResponse([], {}),
   })
   const events = []
-  for await (const ev of adapter.requestChatStream({ model: 'glm-5.2', messages: [] }, account(), ctx, new AbortController().signal)) {
+  // 非 CN 账号：走旧 SOLO llm_utils_chat，验证旧路径行为不被 agent-v3 改造破坏。
+  for await (const ev of adapter.requestChatStream({ model: 'glm-5.2', messages: [] }, account({ token: 'FAKE.TOKEN.X', uid: '1234567890', edition: 'sg' }), ctx, new AbortController().signal)) {
     events.push(ev)
   }
   const err = events.find((e) => e.type === 'error')
@@ -1687,7 +1701,8 @@ test('适配器：对话——流内错误透出，且已流出的正文不被�
     ], {}),
   })
   const events = []
-  for await (const ev of adapter.requestChatStream({ model: 'glm-5.2', messages: [] }, account(), ctx, new AbortController().signal)) {
+  // 非 CN 账号：走旧 SOLO llm_utils_chat，验证旧路径行为不被 agent-v3 改造破坏。
+  for await (const ev of adapter.requestChatStream({ model: 'glm-5.2', messages: [] }, account({ token: 'FAKE.TOKEN.X', uid: '1234567890', edition: 'sg' }), ctx, new AbortController().signal)) {
     events.push(ev)
   }
   // 正文照常透出（不能因为后面出错就把已流出的字吞掉）。
@@ -1717,7 +1732,8 @@ test('适配器：对话——请求体经 SOLO 转换，通道来自目录', as
   })
   for await (const _ of adapter.requestChatStream(
     { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true },
-    account(),
+    // 非 CN 账号：旧 SOLO 路径的请求体转换测试。
+    account({ token: 'FAKE.TOKEN.X', uid: '1234567890', edition: 'sg' }),
     ctx,
     new AbortController().signal,
   )) { /* 消费掉 */ }

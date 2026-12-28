@@ -1528,12 +1528,13 @@ test('端到端：把适配器的 chunk 喂进宿主装配逻辑，流式正文�
 
 // ───────────────────────── 适配器 ─────────────────────────
 
-test('注册表：内置清单包含六个平台（Trae / Qoder / OrcaTerm 已下架，千问办公国内 / 国际版已接入），且接口完整', () => {
+test('注册表：内置清单包含七个平台（Trae 已恢复本机登录 / 自动续期；Qoder / OrcaTerm 仍下架；千问办公国内 / 国际版已接入），且接口完整', () => {
   const adapters = builtinAdapters()
   const registry = new AdapterRegistry()
   registry.registerAll(adapters)
   assert.deepEqual(registry.ids(), [
     'opencode',
+    'trae',
     'workbuddy',
     'workbuddy-intl',
     'raccoon',
@@ -1547,26 +1548,21 @@ test('注册表：内置清单包含六个平台（Trae / Qoder / OrcaTerm 已�
 })
 
 /**
- * ⚠️ Trae 已**下架**（2026-11-02，issue #9）。
- *
- * 演进过程：
- *   - 2026-10-20 用户要求「trae 没有实现，把 trae 直接隐藏掉」→ 当时只是 `visible: false`；
- *   - 2026-11-02 issue #9：用户仍然点到了「登录 Trae」按钮，报「获取授权链接失败」——
- *     因为 `visible` 只是**默认值**，显式配置能打开，而适配器根本没有 `beginLogin`。
- *
- * 所以现在改成**产品层面下架**：不在 `AGENT_ORDER`（⇒ 不注册、不进选择器、设置页不出现），
- * 并在 `RETIRED_AGENTS` 里登记（⇒ 就算有人手工把 `visible` 打开也没用）。
- * 适配器代码与其单测保留 —— 将来补上 OAuth 再解除。
+ * ⚠️ 历史：Trae 曾于 2026-11-02（issue #9）下架，原因是没有登录流程
+ * （`beginLogin` / `pollLogin` 缺失）且刷新走不通；2026-12 补齐「读取本机客户端
+ * 登录态 + v3 DeviceProof 续期 + legacy 回退」后恢复上架、默认可见。
  *
  * `qoder` / `qoder-cn` 于 2026-11-15 按产品决定**永久隐藏**，同样登记在
  * `RETIRED_AGENTS`，且不在注册表 / 配置 schema / 客户端清单里。
  */
-test('Trae / Qoder 已下架：不在注册表，RETIRED_AGENTS 登记，配置也默认不露出', () => {
+test('Trae 已恢复上架（默认可见）；Qoder 仍下架：不在注册表，RETIRED_AGENTS 登记，配置也默认不露出', () => {
   const ids = builtinAdapters().map((adapter) => adapter.id)
-  for (const retired of ['trae', 'qoder', 'qoder-cn']) {
+  for (const retired of ['qoder', 'qoder-cn']) {
     assert.ok(!ids.includes(retired), `${retired} 不能在注册表`)
     assert.ok(RETIRED_AGENTS.includes(retired), `RETIRED_AGENTS 必须同步登记 ${retired}`)
   }
+  assert.ok(ids.includes('trae'), 'trae 已在注册表')
+  assert.ok(!RETIRED_AGENTS.includes('trae'), 'RETIRED_AGENTS 不能再拦 trae')
 
   const resolved = resolveConfig(
     { agents: { qoder: { enabled: true, visible: true }, trae: { enabled: true, visible: true } } },
@@ -1574,13 +1570,15 @@ test('Trae / Qoder 已下架：不在注册表，RETIRED_AGENTS 登记，配置�
   )
   // 不在注册表 ⇒ 连配置项都不再生成（比「生成了但默认关掉」更彻底：
   // 用户连勾都勾不到，也就不会再点到一个必然失败的登录按钮）。
-  for (const retired of ['trae', 'qoder', 'qoder-cn']) {
+  for (const retired of ['qoder', 'qoder-cn']) {
     assert.equal(resolved.agents[retired], undefined, `${retired} 不该再生成配置项`)
   }
+  assert.equal(resolved.agents.trae?.enabled, true, 'trae 恢复后应生成配置项并启用')
+  assert.equal(resolved.agents.trae?.visible, true, 'trae 恢复后应默认可见')
 
   // 其余平台不受影响（商汤小浣熊 2026-10-27 加入，默认可见）
   const active = (config, id) => config.agents[id].enabled === true && config.agents[id].visible === true
-  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen']) {
+  for (const id of ['opencode', 'trae', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen']) {
     assert.equal(active(resolved, id), true, `${id} 不该被连累`)
   }
 })
@@ -2921,18 +2919,18 @@ test('buddyHeaders：五个身份头 + Bearer 一个都不能少', () => {
   assert.equal(cn['x-product'], 'CodeBuddy')
 })
 
-test('内置适配器：六个平台全部已真实现（Trae / Qoder / OrcaTerm 已下架，不再有骨架）', async () => {
+test('内置适配器：七个平台全部已真实现（Trae 已恢复；Qoder / OrcaTerm 仍下架，不再有骨架）', async () => {
   const { builtinAdapters } = await import('../lib/adapters/index.js')
   const adapters = builtinAdapters()
   const byId = new Map(adapters.map((item) => [item.id, item]))
-  // 2026-11-02 Trae 下架、2026-11-15 Qoder / Qoder CN 永久隐藏、2026-11-27 OrcaTerm 隐藏后，注册表里是六个平台。
-  for (const id of ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']) {
+  // 2026-12 Trae 补上本机登录与续期后恢复；2026-11-15 Qoder / Qoder CN 永久隐藏、2026-11-27 OrcaTerm 隐藏后，注册表里是七个平台。
+  for (const id of ['opencode', 'trae', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl']) {
     assert.equal(byId.get(id)?.implemented, true, `${id} 应当已实现`)
     assert.equal(byId.get(id)?.capabilities.chat, true, `${id} 应当声明支持对话`)
   }
   assert.deepEqual(
     adapters.map((item) => item.id),
-    ['opencode', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl'],
+    ['opencode', 'trae', 'workbuddy', 'workbuddy-intl', 'raccoon', 'qianwen', 'qianwen-intl'],
   )
   // 骨架工厂仍然存在（新增平台时的起点），只是当前没有平台停在骨架状态。
   assert.deepEqual([...SKELETON_IDS], ['workbuddy', 'workbuddy-intl'])

@@ -36,9 +36,9 @@ const IMPLEMENTED_IDS = new Set([
  */
 const AGENT_ORDER = [
   'opencode',
-  // ⚠️ `trae` **已下架**（2026-11-02，issue #9）：适配器代码还在（`TraeAdapter` 仍可单独
-  // 实例化、单测照跑），但它没实现登录，界面上只会是一个点了必然失败的入口。
-  // `RETIRED_AGENTS`（config.ts）是同一件事的另一半，两处要一起改。
+  // Trae（2026-12-28 恢复）：补上本机登录态读取与自动续期后重新注册。
+  // 它曾在 2026-11-02（issue #9）因没有 `beginLogin` 被下架，见 `RETIRED_AGENTS`。
+  'trae',
   // `qoder` / `qoder-cn` 已于 2026-11-15 按产品决定永久隐藏，不在注册表里。
   'workbuddy',
   'workbuddy-intl',
@@ -54,8 +54,8 @@ const AGENT_ORDER = [
 /**
  * 全部内置适配器。
  *
- * 对外只有六个平台（Trae / Qoder / Qoder CN 均已下架，不在注册表里）：
- * OpenCode、WorkBuddy（国内 / 国际）、商汤小浣熊、千问办公（国内 / 国际）。
+ * 对外有七个平台（Qoder / Qoder CN 已永久隐藏，不在注册表里）：
+ * OpenCode、Trae、WorkBuddy（国内 / 国际）、商汤小浣熊、千问办公（国内 / 国际）。
  *
  * 骨架工厂（`builtinSkeletons()`）仍然保留 —— 它是**新增平台时的起点**
  * （`docs/EXTENDING.md` 有流程），只是当前没有平台停在骨架状态。

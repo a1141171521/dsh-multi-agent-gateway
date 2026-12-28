@@ -567,6 +567,12 @@ export interface HttpInit {
   /** 直接拿原始 Response（SSE 用），跳过 json 解析。 */
   raw?: boolean
   signal?: AbortSignal
+  /**
+   * 传输层失败时，用公共 DNS-over-HTTPS 重新解析主机并换 IP 重试（仅 https）。
+   * 用于本机 DNS 缓存/上游把域名解析到不可达 IP 的场景：请求地址、Host 与 TLS SNI
+   * 仍保持原域名，只有建立 TCP 连接时使用 DoH 返回的地址。
+   */
+  publicDnsFallback?: boolean
 }
 
 /** 日志器（核心层实现，转 DSH 日志 + 环形缓冲给 UI）。 */

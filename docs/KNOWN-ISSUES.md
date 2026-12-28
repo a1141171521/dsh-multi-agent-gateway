@@ -103,7 +103,9 @@ hy4std   name=Hy4  multiplier=0.29  free=false  source=buddy:config
 
 ---
 
-## 🟢 #0x issue #9：Trae 登录入口点进去必然失败 —— 整条下架（2026-11-02）
+## 🟢 #0x issue #9：Trae 登录入口点进去必然失败 —— 整条下架（2026-11-02）· **2026-12-28 已恢复**
+
+> ✅ **已解决（2026-12-28）**：`TraeAdapter` 已实现 `beginLogin` / `pollLogin`（`mode: 'local'`，只读本机 Trae 客户端 `storage.json` 或 CLI token），并补上自动续期（v3 `DeviceProof` + 旧契约回退）、16 位数字签到设备号与 CN `agent-v3` 对话。`trae` 已从 `RETIRED_AGENTS` 移除，四处可见性全部恢复。验证记录见 `docs/evolution/LOG.md` 的 2026-12-29 条目。
 
 **现象**：点「登录 Trae」→ 弹「获取授权链接失败」。
 

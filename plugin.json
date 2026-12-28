@@ -26,6 +26,12 @@
         "implemented": true
       },
       {
+        "provider": "multiagent-trae",
+        "displayName": "Trae",
+        "agentId": "trae",
+        "implemented": true
+      },
+      {
         "provider": "multiagent-workbuddy",
         "displayName": "WorkBuddy",
         "agentId": "workbuddy",

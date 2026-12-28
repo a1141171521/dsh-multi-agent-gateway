@@ -531,15 +531,15 @@ test('别误伤：hidden 平台（visible:false）在两种判据下都不活跃
   }
 })
 
-test('别误伤：trae 仍然因 visible:false 不在选择器里（真适配器）', () => {
+test('别误伤：trae 默认可见，但零账号时仍被账号门挡在选择器外（真适配器）', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mag-gate-trae-'))
   const adapters = builtinAdapters()
   const config = resolveConfig({ dataDir: dir }, { knownAgentIds: adapters.map((a) => a.id), defaultDataDir: dir })
   const runtime = new GatewayRuntime({ config, adapters, dshLogger: silent })
   try {
-    assert.equal(runtime.isAgentActive('trae'), false, 'trae 默认隐藏')
-    assert.ok(!runtime.exposedAgentIds().includes('trae'), 'trae 不该进选择器')
-    // 免账号的 opencode 零账号仍在；其余四个需账号的平台全部门掉。
+    assert.equal(runtime.isAgentActive('trae'), true, 'trae 已恢复默认可见')
+    assert.ok(!runtime.exposedAgentIds().includes('trae'), '没有账号时 trae 不该进选择器')
+    // 免账号的 opencode 零账号仍在；其余需账号的平台（含 trae）全部门掉。
     assert.deepEqual(runtime.exposedAgentIds(), ['opencode'], '零账号时只剩免账号通道')
   } finally {
     runtime.dispose()

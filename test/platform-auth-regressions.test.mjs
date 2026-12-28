@@ -364,6 +364,7 @@ test('qianwen: declared native OAuth business sessions use the shipped form refr
       authProtocol: 'native-oauth-iam-business', oauthClientId: 'qwenwork-desktop-app' }
     h.ctx.http = async (url, init) => {
       assert.equal(url, 'https://qwenwork.cn/auth/oauth/token')
+      assert.equal(init.publicDnsFallback, true)
       assert.equal(new Headers(init.headers).get('content-type'), 'application/x-www-form-urlencoded')
       assert.deepEqual(Object.fromEntries(new URLSearchParams(init.body)), {
         grant_type: 'refresh_token', client_id: 'qwenwork-desktop-app', refresh_token: 'fixture-refresh',
@@ -373,6 +374,41 @@ test('qianwen: declared native OAuth business sessions use the shipped form refr
     assert.equal((await h.adapter.getCredentials(h.record, h.ctx)).token, 'fixture-native-access')
   } finally { h.close() }
 })
+
+for (const Adapter of [QianwenAdapter, QianwenIntlAdapter]) {
+  const id = new Adapter().id
+  test(`${id}: web-domain quota and native OAuth refresh opt into public DNS fallback`, async () => {
+    const h = harness(Adapter)
+    try {
+      h.record.credentials = { token: JWT, refreshToken: 'fixture-refresh', expiresAt: NOW - 1 }
+      const seen = []
+      h.ctx.http = async (url, init) => {
+        seen.push({ url, fallback: init.publicDnsFallback, timeoutMs: init.timeoutMs })
+        return url.includes('/user/v2/quota')
+          ? json({ code: 'ok', data: { remaining: 12.5, exceeded: false } })
+          : rotated()
+      }
+      await h.adapter.getCredentials(h.record, h.ctx)
+      const quota = await h.adapter.getQuota(h.record, h.ctx)
+      assert.equal(quota.remaining, 12.5)
+      assert.equal(quota.error, undefined)
+      const quotaCall = seen.find((item) => item.url.endsWith('/user/v2/quota'))
+      assert.equal(quotaCall.fallback, true)
+      assert.equal(quotaCall.timeoutMs, 15_000)
+    } finally { h.close() }
+  })
+  test(`${id}: transport-level quota failure keeps a useful reason instead of bare HTTP 0`, async () => {
+    const h = harness(Adapter)
+    try {
+      h.ctx.http = async () => ({ ok: false, status: 0, kind: 'network', headers: new Headers(), body: undefined, text: '', message: 'fetch failed: connect ETIMEDOUT 203.0.113.1:443' })
+      const quota = await h.adapter.getQuota(h.record, h.ctx)
+      assert.equal(quota.remaining, undefined)
+      assert.match(quota.error, /网络错误/)
+      assert.match(quota.error, /connect ETIMEDOUT 203\.0\.113\.1/)
+      assert.doesNotMatch(quota.error, /HTTP 0/)
+    } finally { h.close() }
+  })
+}
 
 test('runtime: successful chat-scope probes can restore model health', async () => {
   const h = harness(QianwenAdapter)

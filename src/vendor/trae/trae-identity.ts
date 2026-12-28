@@ -129,6 +129,21 @@ export interface TraeCredential {
   device_id: string
   /** 企业 id（部分账号有）。 */
   enterprise_id?: string
+  /**
+   * 刷新主机（`https://api.trae.cn` 等）与 edition（`cn` / `sg` / `solo` / `solo-sg`）。
+   *
+   * 新版本桌面端不再在 `storage.json` 的凭据明文里写 `host`，此时刷新主机
+   * 按 edition 取默认（见 `trae-refresh.ts`）；`sg` / `solo-sg` 无默认主机，
+   * 只能靠凭据里的 `host`。
+   */
+  host?: string
+  edition?: string
+  /** refresh_token 的过期时刻（毫秒字符串）；缺失时视为未知。 */
+  refresh_expires_at?: string
+  /** 本机设备密钥对（PEM），用于 v3 刷新的 DeviceProof 签名。 */
+  device_key_pair?: { privateKeyPEM: string; publicKeyPEM: string }
+  /** 账号所在区域（`cn` / `ai` 等；本地登录态里 `userRegion.region` 归一后的值）。 */
+  user_region?: string
 }
 
 /**
@@ -168,6 +183,20 @@ export function toTraeCredential(
   const phone = typeof raw.phone === 'string' ? raw.phone : undefined
   const email = typeof raw.email === 'string' ? raw.email : undefined
   const enterpriseId = typeof raw.enterprise_id === 'string' ? raw.enterprise_id : undefined
+  const host = typeof raw.host === 'string' && raw.host !== '' ? raw.host : undefined
+  const edition = typeof raw.edition === 'string' && raw.edition !== '' ? raw.edition : undefined
+  const userRegion = typeof raw.userRegion === 'string' && raw.userRegion.trim() !== '' ? raw.userRegion.trim() : undefined
+  const refreshExpiresAt = typeof raw.refreshExpiresAt === 'number' && Number.isFinite(raw.refreshExpiresAt)
+    ? String(raw.refreshExpiresAt)
+    : typeof raw.refreshExpiresAt === 'string' && raw.refreshExpiresAt !== ''
+      ? raw.refreshExpiresAt
+      : undefined
+  const rawKeyPair = raw.device_key_pair
+  const deviceKeyPair = typeof rawKeyPair === 'object' && rawKeyPair !== null
+    && typeof (rawKeyPair as Record<string, unknown>).privateKeyPEM === 'string'
+    && typeof (rawKeyPair as Record<string, unknown>).publicKeyPEM === 'string'
+    ? { privateKeyPEM: (rawKeyPair as Record<string, string>).privateKeyPEM, publicKeyPEM: (rawKeyPair as Record<string, string>).publicKeyPEM }
+    : undefined
   return {
     access_token: accessToken,
     refresh_token: refreshToken,
@@ -179,6 +208,11 @@ export function toTraeCredential(
     machine_id: storedMachine !== '' ? storedMachine : fallback.machineId,
     device_id: storedDevice !== '' ? storedDevice : fallback.deviceId,
     ...(enterpriseId === undefined || enterpriseId === '' ? {} : { enterprise_id: enterpriseId }),
+    ...(host === undefined ? {} : { host }),
+    ...(edition === undefined ? {} : { edition }),
+    ...(refreshExpiresAt === undefined ? {} : { refresh_expires_at: refreshExpiresAt }),
+    ...(userRegion === undefined ? {} : { user_region: userRegion }),
+    ...(deviceKeyPair === undefined ? {} : { device_key_pair: deviceKeyPair }),
   }
 }
 
