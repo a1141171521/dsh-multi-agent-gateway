@@ -45,6 +45,13 @@ import {
   refreshTraeCredential,
 } from '../../lib/vendor/trae/trae-refresh.js'
 import { TraeAdapter } from '../../lib/adapters/trae.js'
+import {
+  buildTraeOAuthUrl,
+  parseTraeOAuthCallbackDetailed,
+  startTraeOAuthFlow,
+  traeOAuthTraceId,
+  TRAE_OAUTH_CLIENT_ID,
+} from '../../lib/vendor/trae/trae-oauth.js'
 
 // ───────────────────────── 测试脚手架 ─────────────────────────
 
@@ -647,72 +654,264 @@ test('refreshTraeCredential：缺 refreshToken / 未知 edition 直接报错', a
   await assert.rejects(() => refreshTraeCredential({ refreshToken: 'RT', edition: 'nope' }, { http }), /Trae nope refresh contract is not verified/)
 })
 
-// ═══════════════════════ 四、适配器：本机登录（beginLogin / pollLogin） ═══════════════════════
+// ═══════════════════════ 四、适配器：网页授权登录（beginLogin / pollLogin） ═══════════════════════
 
-test('适配器：beginLogin 返回 local 模式，不会编一个网页授权链接', async () => {
-  const adapter = new TraeAdapter()
-  const started = await adapter.beginLogin(makeCtx())
-  assert.equal(started.mode, 'local')
-  assert.equal(started.state.kind, 'local')
+/** 构造一个可控的假授权会话（不监听端口）。 */
+function fakeFlow(overrides = {}) {
+  let outcome = { status: 'pending' }
+  const flow = {
+    machineId: 'a'.repeat(32),
+    deviceId: 'b'.repeat(32),
+    port: 18080,
+    callbackUrl: 'http://127.0.0.1:18080/authorize',
+    authUrl: 'https://www.trae.cn/authorization?login_version=1&auth_from=solo',
+    closed: false,
+    cancelled: false,
+    getOutcome: () => outcome,
+    close() { flow.closed = true },
+    cancel(message) { outcome = { status: 'failed', message: message ?? 'cancelled' }; flow.cancelled = true },
+    waitForCallback: async () => { throw new Error('not used') },
+    settle(next) { outcome = next },
+    ...overrides,
+  }
+  return flow
+}
+
+function oauthRoute(extra = {}) {
+  return (url, init) => {
+    if (url.endsWith('/cloudide/api/v3/trae/oauth/ExchangeToken')) {
+      return ok({ Result: { Token: 'AT1', RefreshToken: 'RT2', TokenExpireAt: 1_900_000_000_000, RefreshExpireAt: 1_910_000_000_000 } })
+    }
+    if (url.endsWith('/cloudide/api/v3/trae/GetUserInfo')) {
+      return ok({ Result: { UserID: 'u-1', ScreenName: 'alice', NonPlainTextMobile: '130******00' } })
+    }
+    return extra(url, init) ?? fail(404, 'unexpected url')
+  }
+}
+
+test('适配器：beginLogin 返回网页授权链接与 oauth 状态，不用 local 模式', async () => {
+  const flows = [fakeFlow(), fakeFlow({ authUrl: 'https://www.trae.cn/authorization?second=1' })]
+  const seen = []
+  const adapter = new TraeAdapter({
+    oauthFlowStarter: async (options) => { seen.push(options); return flows.shift() },
+  })
+  const ctx = makeCtx()
+  const started = await adapter.beginLogin(ctx)
+  assert.equal(started.mode, undefined, '不带 mode：客户端才会按普通链接打开 authUrl')
+  assert.equal(started.state.kind, 'oauth')
   assert.equal(started.expiresInSec, 600)
-  assert.match(started.message, /客户端/)
-  assert.match(started.message, /读取登录态/)
-  assert.equal(started.authUrl, 'https://www.trae.cn/')
+  assert.match(started.authUrl, /^https:\/\/www\.trae\.cn\/authorization\?/)
+  assert.deepEqual(seen[0], { preferredPort: 18080 })
+  assert.equal(started.message, undefined)
+
+  // 再次发起：上一次未完成的回调会话被取消，避免遗留监听。
+  const again = await adapter.beginLogin(ctx)
+  assert.match(again.authUrl, /second=1/)
 })
 
-test('适配器：pollLogin 读不到 / 状态异常 → pending / failed；读到 → ready（accountKey / source）', async () => {
-  let current
-  const adapter = new TraeAdapter({ localAuthReader: () => current })
-  const ctx = makeCtx()
+test('适配器：beginLogin 启动回调服务失败时给出可读错误', async () => {
+  const adapter = new TraeAdapter({ oauthFlowStarter: async () => { throw new Error('端口被占用') } })
+  await assert.rejects(() => adapter.beginLogin(makeCtx()), /无法发起 Trae 网页授权登录：端口被占用/)
+})
 
+test('适配器：pollLogin 状态异常 / 会话超时 → failed', async () => {
+  const adapter = new TraeAdapter({ oauthFlowStarter: async () => fakeFlow() })
+  const ctx = makeCtx()
   assert.equal((await adapter.pollLogin({ kind: 'other' }, ctx)).status, 'failed')
   assert.equal((await adapter.pollLogin(undefined, ctx)).status, 'failed')
-
-  const none = await adapter.pollLogin({ kind: 'local', startedAt: 0 }, ctx)
-  assert.equal(none.status, 'pending')
-  assert.match(none.message, /尚未在本机找到 Trae 登录态/)
-
-  // 读到但既没有 uid 也没有 account 名 → pending 并说明缺什么。
-  current = { edition: 'cn', source: 'desktop', credentials: { token: 'T', uid: '', source: 'local' } }
-  const noId = await adapter.pollLogin({ kind: 'local', startedAt: 0 }, ctx)
-  assert.equal(noId.status, 'pending')
-  assert.match(noId.message, /没有账号标识/)
-
-  // 正常：桌面端登录态；account 名优先做标签，accountKey = uid。
-  current = { edition: 'cn', source: 'desktop', credentials: { token: 'T1', refreshToken: 'RT1', expiresAt: NOW + 3_600_000, uid: 'u-1', account: 'alice', source: 'local', accountKey: 'u-1' } }
-  const ready = await adapter.pollLogin({ kind: 'local', startedAt: 0 }, ctx)
-  assert.equal(ready.status, 'ready')
-  assert.equal(ready.label, 'alice')
-  assert.equal(ready.accountKey, 'u-1')
-  assert.equal(ready.credentials.token, 'T1')
-  assert.equal(ready.credentials.refreshToken, 'RT1')
-  assert.equal(ready.credentials.uid, 'u-1')
-  assert.equal(ready.credentials.source, 'local')
-  assert.match(ready.message, /已读取本机 Trae 登录态（cn）/)
-
-  // CLI 来源：没有 account 名时标签是「Trae CLI 账号」，credentials.source = local-cli。
-  current = { edition: 'cn', source: 'cli', credentials: { token: 'T2', uid: 'u-cli', source: 'local-cli' } }
-  const cli = await adapter.pollLogin({ kind: 'local', startedAt: 0 }, ctx)
-  assert.equal(cli.status, 'ready')
-  assert.equal(cli.label, 'Trae CLI 账号')
-  assert.equal(cli.accountKey, 'u-cli')
-  assert.equal(cli.credentials.source, 'local-cli')
-  assert.match(cli.message, /CLI/)
-
-  // 只有 account 名没有 uid：用 account 名当 accountKey 并补成 uid。
-  current = { edition: 'cn', source: 'desktop', credentials: { token: 'T3', uid: '', account: 'bob', source: 'local' } }
-  const byName = await adapter.pollLogin({ kind: 'local', startedAt: 0 }, ctx)
-  assert.equal(byName.status, 'ready')
-  assert.equal(byName.label, 'bob')
-  assert.equal(byName.accountKey, 'bob')
-  assert.equal(byName.credentials.uid, 'bob')
+  // 宿主判定过期后不会再调；这里再兜一层（startedAt 早于 10 分钟 + 30 秒）。
+  const stale = await adapter.pollLogin({ kind: 'oauth', startedAt: Date.now() - 11 * 60_000, flow: fakeFlow() }, ctx)
+  assert.equal(stale.status, 'failed')
+  assert.match(stale.message, /超时/)
 })
 
-test('适配器：pollLogin 读本机时抛错 → 按 pending 处理（不把异常抛给轮询）', async () => {
-  const adapter = new TraeAdapter({ localAuthReader: () => { throw new Error('disk on fire') } })
-  const out = await adapter.pollLogin({ kind: 'local', startedAt: 0 }, makeCtx())
-  assert.equal(out.status, 'pending')
-  assert.match(out.message, /尚未在本机找到/)
+test('适配器：pollLogin 等待中 → pending；回调失败 → failed', async () => {
+  const flow = fakeFlow()
+  const adapter = new TraeAdapter({ oauthFlowStarter: async () => flow })
+  const ctx = makeCtx()
+  const state = (await adapter.beginLogin(ctx)).state
+
+  const pending = await adapter.pollLogin(state, ctx)
+  assert.equal(pending.status, 'pending')
+  assert.match(pending.message, /等待浏览器完成 Trae 授权/)
+
+  flow.settle({ status: 'failed', message: '回调未携带 refreshToken / userJwt.Token / code' })
+  const failed = await adapter.pollLogin(state, ctx)
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.message, /TRAE 登录失败：回调未携带/)
+})
+
+test('适配器：pollLogin 回调成功 → ExchangeToken 换新 + GetUserInfo 补 uid → ready（source=browser）', async () => {
+  const flow = fakeFlow()
+  const adapter = new TraeAdapter({ oauthFlowStarter: async () => flow })
+  const ctx = makeCtx({ route: oauthRoute() })
+  const state = (await adapter.beginLogin(ctx)).state
+  flow.settle({ status: 'ready', info: { refreshToken: 'RT1', accessToken: '', uid: '', nickname: '', enterpriseId: '' } })
+
+  const ready = await adapter.pollLogin(state, ctx)
+  assert.equal(ready.status, 'ready')
+  assert.equal(ready.accountKey, 'u-1')
+  assert.equal(ready.label, 'alice')
+  assert.equal(ready.credentials.token, 'AT1')
+  assert.equal(ready.credentials.refreshToken, 'RT2')
+  assert.equal(ready.credentials.uid, 'u-1')
+  assert.equal(ready.credentials.machine_id, 'a'.repeat(32))
+  assert.equal(ready.credentials.device_id, 'b'.repeat(32))
+  assert.equal(ready.credentials.source, 'browser')
+  assert.equal(ready.credentials.host, 'https://api.trae.com.cn')
+  assert.equal(ready.credentials.edition, 'cn')
+  assert.equal(ready.credentials.userRegion, 'CN')
+  assert.equal(ready.credentials.expiresAt, 1_900_000_000_000)
+  assert.equal(ready.credentials.refreshExpiresAt, 1_910_000_000_000)
+  assert.ok(!ready.message.includes('AT1'), 'token 不应出现在可展示的 message 里')
+  assert.equal(ready.label, 'alice')
+
+  // 交换令牌用的是旧契约（与官方客户端一致）：ClientID = SOLO client、ClientSecret = '-'。
+  const exchangeCall = ctx.calls.find((call) => call.url.endsWith('/cloudide/api/v3/trae/oauth/ExchangeToken'))
+  assert.ok(exchangeCall !== undefined)
+  const exchangeBody = JSON.parse(exchangeCall.init.body)
+  assert.equal(exchangeBody.ClientID, 'en1oxy7wnw8j9n')
+  assert.equal(exchangeBody.ClientSecret, '-')
+  assert.equal(exchangeBody.RefreshToken, 'RT1')
+  const userInfoCall = ctx.calls.find((call) => call.url.endsWith('/cloudide/api/v3/trae/GetUserInfo'))
+  assert.ok(userInfoCall !== undefined)
+  assert.equal(userInfoCall.init.headers['X-Cloudide-Token'], 'AT1')
+})
+
+test('适配器：pollLogin 换令牌失败 → failed，日志不含凭据原文', async () => {
+  const flow = fakeFlow()
+  const adapter = new TraeAdapter({ oauthFlowStarter: async () => flow })
+  const ctx = makeCtx({
+    route: (url) => {
+      if (url.includes('ExchangeToken')) return fail(401, '{"message":"refresh token expired"}')
+      return ok({ Result: { UserID: 'u-1' } })
+    },
+  })
+  const state = (await adapter.beginLogin(ctx)).state
+  flow.settle({ status: 'ready', info: { refreshToken: 'SECRET-RT-1', accessToken: '', uid: 'u-1', nickname: 'alice', enterpriseId: '' } })
+  const out = await adapter.pollLogin(state, ctx)
+  assert.equal(out.status, 'failed')
+  assert.match(out.message, /TRAE 登录失败：/)
+  assert.ok(!out.message.includes('SECRET-RT-1'))
+})
+
+test('适配器：pollLogin 返回的 uid 为空 → failed', async () => {
+  const flow = fakeFlow()
+  const adapter = new TraeAdapter({ oauthFlowStarter: async () => flow })
+  const ctx = makeCtx({
+    route: (url) => {
+      if (url.includes('ExchangeToken')) return ok({ Result: { Token: 'AT1', RefreshToken: 'RT2', TokenExpireAt: 1_900_000_000_000 } })
+      return ok({ Result: {} })
+    },
+  })
+  const state = (await adapter.beginLogin(ctx)).state
+  flow.settle({ status: 'ready', info: { refreshToken: 'RT1', accessToken: '', uid: '', nickname: '', enterpriseId: '' } })
+  const out = await adapter.pollLogin(state, ctx)
+  assert.equal(out.status, 'failed')
+  assert.match(out.message, /未能确定.*uid/)
+})
+
+// ═══════════════════════ 四之二、trae-oauth 纯函数与本机回调 ═══════════════════════
+
+test('trae-oauth：授权 URL 含 17 个参数（auth_callback_url / client_id / login_trace_id 等）', () => {
+  const machineId = 'm'.repeat(32)
+  const deviceId = 'd'.repeat(32)
+  const url = buildTraeOAuthUrl({ machineId, deviceId, callbackUrl: 'http://127.0.0.1:18080/authorize' })
+  const parsed = new URL(url)
+  assert.equal(parsed.origin + parsed.pathname, 'https://www.trae.cn/authorization')
+  const q = parsed.searchParams
+  assert.equal(q.get('login_version'), '1')
+  assert.equal(q.get('auth_from'), 'solo')
+  assert.equal(q.get('login_channel'), 'native_ide')
+  assert.equal(q.get('auth_type'), 'local')
+  assert.equal(q.get('client_id'), TRAE_OAUTH_CLIENT_ID)
+  assert.equal(q.get('redirect'), '0')
+  assert.equal(q.get('auth_callback_url'), 'http://127.0.0.1:18080/authorize')
+  assert.equal(q.get('machine_id'), machineId)
+  assert.equal(q.get('device_id'), deviceId)
+  assert.equal(q.get('x_device_id'), deviceId)
+  assert.equal(q.get('x_machine_id'), machineId)
+  assert.equal(q.get('x_device_brand'), 'PC')
+  assert.equal(q.get('x_device_type'), 'PC')
+  assert.equal(q.get('x_os_version'), '1.0')
+  assert.equal(q.get('x_app_version'), '0.1.52')
+  assert.equal(q.get('x_app_type'), 'stable')
+  assert.equal(q.get('login_trace_id'), traeOAuthTraceId(machineId, deviceId))
+  assert.equal(q.get('login_trace_id').length, 16)
+  assert.equal(q.get('plugin_version').length > 0, true)
+  assert.equal([...q.keys()].length, 18)
+})
+
+test('trae-oauth：解析回调——query.refreshToken / userJwt.RefreshToken / userJwt.Token / 错误形态', () => {
+  const userInfo = encodeURIComponent(JSON.stringify({ UserID: 'u-9', ScreenName: '张三', TenantID: 't-1' }))
+  const a = parseTraeOAuthCallbackDetailed(`/authorize?refreshToken=RT-Q&userInfo=${userInfo}`)
+  assert.equal(a.ok, true)
+  assert.equal(a.info.refreshToken, 'RT-Q')
+  assert.equal(a.info.accessToken, '')
+  assert.equal(a.info.uid, 'u-9')
+  assert.equal(a.info.nickname, '张三')
+  assert.equal(a.info.enterpriseId, 't-1')
+
+  const userJwt = encodeURIComponent(JSON.stringify({ Token: 'AT-J', RefreshToken: 'RT-J' }))
+  const b = parseTraeOAuthCallbackDetailed(`/authorize?userJwt=${userJwt}`)
+  assert.equal(b.ok, true)
+  assert.equal(b.info.refreshToken, 'RT-J')
+  assert.equal(b.info.accessToken, '')
+
+  const userJwtOnly = encodeURIComponent(JSON.stringify({ Token: 'AT-ONLY' }))
+  const c = parseTraeOAuthCallbackDetailed(`/authorize?userJwt=${userJwtOnly}`)
+  assert.equal(c.ok, true)
+  assert.equal(c.info.accessToken, 'AT-ONLY')
+  assert.equal(c.info.refreshToken, '')
+
+  const pkce = parseTraeOAuthCallbackDetailed('/authorize?code=abc&authCodeInfo=' + encodeURIComponent(JSON.stringify({ code: 'abc' })))
+  assert.equal(pkce.ok, false)
+  assert.equal(pkce.authCodeFlow, true)
+  assert.match(pkce.reason, /PKCE/)
+
+  const empty = parseTraeOAuthCallbackDetailed('/authorize?foo=bar')
+  assert.equal(empty.ok, false)
+  assert.equal(empty.authCodeFlow, false)
+  assert.match(empty.reason, /未携带/)
+})
+
+test('trae-oauth：本机回调服务器收到合法回调后落定 ready 并关闭', async () => {
+  const flow = await startTraeOAuthFlow({ preferredPort: 0, timeoutMs: 5_000 })
+  try {
+    assert.equal(flow.callbackUrl, `http://127.0.0.1:${flow.port}/authorize`)
+    assert.equal(flow.getOutcome().status, 'pending')
+    assert.equal(new URL(flow.authUrl).searchParams.get('auth_callback_url'), flow.callbackUrl)
+    const resp = await fetch(`${flow.callbackUrl}?refreshToken=RT-LIVE&userInfo=${encodeURIComponent(JSON.stringify({ UserID: 'u-live', ScreenName: 'live' }))}`)
+    assert.equal(resp.status, 200)
+    await resp.text()
+    const outcome = flow.getOutcome()
+    assert.equal(outcome.status, 'ready')
+    assert.equal(outcome.info.refreshToken, 'RT-LIVE')
+    const again = await flow.waitForCallback()
+    assert.equal(again.uid, 'u-live')
+  } finally {
+    flow.close()
+  }
+})
+
+test('trae-oauth：本机回调服务器的非法回调 / 404 / 方法不对', async () => {
+  const flow = await startTraeOAuthFlow({ preferredPort: 0, timeoutMs: 5_000 })
+  try {
+    const notFound = await fetch(`http://127.0.0.1:${flow.port}/other`)
+    assert.equal(notFound.status, 404)
+    await notFound.text()
+    const post = await fetch(flow.callbackUrl, { method: 'POST' })
+    assert.equal(post.status, 405)
+    await post.text()
+    const bad = await fetch(`${flow.callbackUrl}?foo=bar`)
+    assert.equal(bad.status, 400)
+    await bad.text()
+    const outcome = flow.getOutcome()
+    assert.equal(outcome.status, 'failed')
+    assert.match(outcome.message, /未携带/)
+  } finally {
+    flow.close()
+  }
 })
 
 // ═══════════════════════ 五、适配器：自动续期 ═══════════════════════

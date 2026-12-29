@@ -66,6 +66,17 @@ export interface TraeRefreshCredential {
   userId?: string
   host?: string
   edition?: string
+  /**
+   * 凭据来源（我们的扁平凭据里的 `source`）。
+   *
+   * - `browser`：本插件「网页授权登录」拿到的凭据。它的 refreshToken 由官方授权页签发，
+   *   只能走旧契约 `/cloudide/api/v3/trae/oauth/ExchangeToken` + SOLO ClientID
+   *   （`en1oxy7wnw8j9n`）+ `ClientSecret:'-'`——与官方客户端 / 参考插件同一套协议；
+   *   v3 新契约只认桌面客户端自己登录产生的 refreshToken（还要求设备私钥签名匹配），
+   *   拿它去刷只会失败并把一次性 refresh token 白白消费掉。
+   * - `local` / `local-cli` / 缺省：桌面客户端或手工粘贴的凭据，仍按 v3 优先、旧契约回退。
+   */
+  source?: string
 }
 
 /** 刷新 HTTP 调用结果（与 `ctx.http` 的 `HttpResult` 结构兼容的最小子集）。 */
@@ -91,6 +102,13 @@ export interface TraeRefreshOptions {
   /** 测试注入：固定时间戳（秒）与 nonce（hex）。 */
   timestamp?: number
   nonce?: string
+  /**
+   * `true` 时先试旧契约（浏览器授权登录的 refresh token 必须这样刷）；
+   * 缺省时按 `credential.source === 'browser'` 自动判断。
+   */
+  preferLegacy?: boolean
+  /** 旧契约请求体里的 ClientID；缺省时浏览器授权用 SOLO ClientID，其余用 `contract.clientId`。 */
+  legacyClientId?: string
 }
 
 function trimNonEmpty(value: unknown): string {
@@ -327,25 +345,44 @@ export async function refreshTraeCredential(
   const host = traeRefreshHostOf(credential)
   const device = options.device
   const attempts: string[] = []
-  if (device?.deviceKeyPair === undefined) {
-    attempts.push(`${contract.path}: no device keypair in this install's storage`)
-  } else {
+  // 浏览器授权登录的 refresh token 走旧契约 + SOLO ClientID；其余仍 v3 优先。
+  const preferLegacy = options.preferLegacy === true || credential.source === 'browser'
+  const legacyClientId = options.legacyClientId ?? (preferLegacy ? TRAE_SOLO_CLIENT_ID : contract.clientId)
+  const tryLegacy = async (): Promise<TraeRefreshOutcome> => {
+    const legacyBody = buildTraeLegacyRefreshBody(credential, legacyClientId)
+    return postExchangeToken(options.http, host, TRAE_LEGACY_EXCHANGE_TOKEN_PATH, legacyBody, options.signal, 'Trae token refresh (legacy)')
+  }
+  const tryCurrent = async (): Promise<TraeRefreshOutcome> => {
+    if (device?.deviceKeyPair === undefined) {
+      throw new Error("no device keypair in this install's storage")
+    }
+    const body = buildTraeCurrentRefreshBody(credential, contract, { ...device, deviceKeyPair: device.deviceKeyPair }, {
+      platform: options.platform ?? process.platform,
+      ...(options.timestamp === undefined ? {} : { timestamp: options.timestamp }),
+      ...(options.nonce === undefined ? {} : { nonce: options.nonce }),
+    })
+    return postExchangeToken(options.http, host, contract.path, body, options.signal, 'Trae token refresh')
+  }
+  let legacyTried = false
+  if (preferLegacy) {
+    legacyTried = true
     try {
-      const body = buildTraeCurrentRefreshBody(credential, contract, { ...device, deviceKeyPair: device.deviceKeyPair }, {
-        platform: options.platform ?? process.platform,
-        ...(options.timestamp === undefined ? {} : { timestamp: options.timestamp }),
-        ...(options.nonce === undefined ? {} : { nonce: options.nonce }),
-      })
-      return await postExchangeToken(options.http, host, contract.path, body, options.signal, 'Trae token refresh')
+      return await tryLegacy()
     } catch (error) {
-      attempts.push(`${contract.path}: ${error instanceof Error ? error.message : String(error)}`)
+      attempts.push(`${TRAE_LEGACY_EXCHANGE_TOKEN_PATH}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
   try {
-    const legacyBody = buildTraeLegacyRefreshBody(credential, contract.clientId)
-    return await postExchangeToken(options.http, host, TRAE_LEGACY_EXCHANGE_TOKEN_PATH, legacyBody, options.signal, 'Trae token refresh (legacy)')
+    return await tryCurrent()
   } catch (error) {
-    attempts.push(`${TRAE_LEGACY_EXCHANGE_TOKEN_PATH}: ${error instanceof Error ? error.message : String(error)}`)
+    attempts.push(`${contract.path}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (!legacyTried) {
+    try {
+      return await tryLegacy()
+    } catch (error) {
+      attempts.push(`${TRAE_LEGACY_EXCHANGE_TOKEN_PATH}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
   throw new Error(`Trae token refresh failed — ${attempts.join('; ')}`)
 }

@@ -374,6 +374,13 @@ export function buildTraeCredential(
     const exp = jwtExpiresAtMs(exchange.accessToken)
     expiresAt = exp === undefined ? '' : String(exp)
   }
+  // RefreshExpireAt：秒 / 毫秒都可能；0 或无法解析时不带（不编一个过期时间）。
+  let refreshExpiresAt: string | undefined
+  const rawRefreshExpire = exchange.refreshExpireAt
+  if (typeof rawRefreshExpire === 'number' && Number.isFinite(rawRefreshExpire) && rawRefreshExpire > 0) {
+    const ms = rawRefreshExpire > 1e12 ? rawRefreshExpire : rawRefreshExpire * 1000
+    refreshExpiresAt = String(Math.round(ms))
+  }
   return {
     access_token: exchange.accessToken,
     refresh_token: exchange.refreshToken,
@@ -385,6 +392,7 @@ export function buildTraeCredential(
     machine_id: session.machineId,
     device_id: session.deviceId,
     ...(userInfo.enterpriseId === '' ? {} : { enterprise_id: userInfo.enterpriseId }),
+    ...(refreshExpiresAt === undefined ? {} : { refresh_expires_at: refreshExpiresAt }),
   }
 }
 

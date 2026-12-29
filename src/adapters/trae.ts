@@ -15,28 +15,35 @@
  * | 积分余额 | ✅ | `ide_user_ent_usage` |
  * | 流式对话 | ✅ | 自定义 SOLO SSE → 归一化事件 |
  * | 活动任务 | ❌ | 上游没有独立的活动任务体系（capabilities.tasks = false） |
+ * | 网页授权登录 | ✅ | 官方授权页 `https://www.trae.cn/authorization` → 本机 `127.0.0.1:18080` 回调 → ExchangeToken |
  * | 本机登录态 | ✅ | 直接读取 Trae 官方客户端（桌面 storage.json / CLI token），只读 |
  * | 自动续期 | ✅ | 走新契约 v3 ExchangeToken（DeviceProof 签名）+ 旧契约回退 |
  *
- * ## 登录方式：读本机 Trae 客户端的登录态（不猜网页授权）
+ * ## 登录方式
  *
- * Trae 没有可用的网页授权流程，登录态在本机客户端里（`storage.json` 的
- * `iCubeAuthInfo://icube.cloudide`，加密存；或 CLI 的 `trae-jwt-token`）。
- * 本适配器实现 `beginLogin` / `pollLogin`（`mode: 'local'`）：用户在 Trae
- * 官方客户端登录后，插件只读地读取登录态并加密存进自己的账号库 —— 不写
- * 回、不修改 Trae 的任何文件。同时仍支持手工粘贴 access token。
+ * 1. **网页授权（默认）**：`beginLogin` 起本机 `127.0.0.1` 回调服务并返回官方
+ *    授权链接（`https://www.trae.cn/authorization?...`），浏览器里登录后 Trae
+ *    回调 `?refreshToken=…&userInfo=…&userJwt=…`；`pollLogin` 用回调里的 refreshToken
+ *    `ExchangeToken` 换新 access（并轮换 refreshToken）+ `GetUserInfo` 补齐 uid。
+ *    这与官方客户端 / 参考插件 `dsh-our-free-model` 的登录协议一致，登录态由本插件
+ *    独立持有（不依赖本机客户端是否还保持最新）。
+ * 2. **兼容旧账号**：此前通过「读取登录态」录入的账号、手工粘贴的 access token 仍可用；
+ *    凭据过期 / 被上游拒绝时走自动续期。
  *
  * ## 自动续期
  *
  * - 临期（5 分钟内）或真实鉴权失败时刷新一次；
- * - 新契约 `/trae/api/v3/oauth/ExchangeToken`：用本机 `storage.json` 里的
- *   设备私钥给 `DeviceProof` 签名（`trae-refresh.ts`）；没有密钥对或新契约
- *   失败时回退旧契约 `/cloudide/api/v3/trae/oauth/ExchangeToken`；
+ * - 先试官方客户端同款旧契约 `/cloudide/api/v3/trae/oauth/ExchangeToken`
+ *   （`api.trae.com.cn`，client `en1oxy7wnw8j9n`，`ClientSecret:'-'`）——与网页授权
+ *   同一套协议，登录拿到的 refreshToken 必须走这条（v3 新契约只认客户端自己登录
+ *   产生的 refreshToken，签名设备也不匹配）；失败再试新契约 `/trae/api/v3/oauth/ExchangeToken`
+ *   （用本机 `storage.json` 里的设备私钥给 `DeviceProof` 签名）；
  * - 刷新令牌**会轮换**：响应里的新 `RefreshToken` / `RefreshExpireAt` 写回账号库；
  *   同账号并发请求合并为一次刷新，失败 60 秒冷却，避免重复消费一次性 refresh token。
  *
  * ## 设备身份
  *
+ * - 网页授权登录：每次登录独立生成随机 `machine_id` / `device_id`（与官方客户端登录同款）；
  * - 从本机客户端读到的登录态带**真实**的 `machine_id` / `device_id`（只读）；
  * - 手工粘贴的凭据没有「登录时刻」，按账号 id 确定性派生（`deriveMachineId` /
  *   `deriveDeviceId`），重启后不变、各账号互不相同。
@@ -83,6 +90,15 @@ import {
   type TraeRefreshHttpResult,
 } from '../vendor/trae/trae-refresh.js'
 import { traeCheckinHeaders, traeOAuthHeaders, traeSOLOHeaders } from '../vendor/trae/trae-headers.js'
+import {
+  TRAE_OAUTH_CALLBACK_PORT,
+  TRAE_OAUTH_CLIENT_ID,
+  TRAE_LOGIN_TIMEOUT_MS,
+  exchangeTraeOAuthCallback,
+  startTraeOAuthFlow,
+  type TraeOAuthFlow,
+  type TraeOAuthHttpResult,
+} from '../vendor/trae/trae-oauth.js'
 import {
   isTraeModelCallable,
   parseTraeBatchModelList,
@@ -172,12 +188,28 @@ function normalizeRefreshEdition(edition: string | undefined): TraeRefreshEditio
   }
 }
 
+/** 网页授权换凭据用的最小 HTTP 客户端（形态对齐 `ctx.http`）。 */
+type TraeOAuthHttpClient = (
+  url: string,
+  init: {
+    method: string
+    headers: Record<string, string>
+    body: string
+    timeoutMs?: number
+    signal?: AbortSignal
+  },
+) => Promise<TraeOAuthHttpResult>
+
 /** 构造参数（全部可选，仅为测试注入本机读取器/身份读取器；生产用默认真实读取）。 */
 export interface TraeAdapterOptions {
   localAuthReader?: () => TraeLocalAuthState | undefined
   refreshDeviceReader?: (edition: TraeRefreshEdition) => TraeRefreshDevice | undefined
   /** 测试注入：取 agent-v3 需要的完整安装身份（默认读本机真实 storage.json）。 */
   identityReader?: (edition: TraeRefreshEdition) => TraeAgentV3Identity | undefined
+  /** 测试注入：启动网页授权回调会话（默认 `startTraeOAuthFlow`，真实监听 127.0.0.1）。 */
+  oauthFlowStarter?: (options: { preferredPort?: number }) => Promise<TraeOAuthFlow>
+  /** 测试注入：用回调换凭据的 HTTP 客户端（默认走 `ctx.http`）。 */
+  oauthHttp?: (ctx: AdapterContext) => TraeOAuthHttpClient
 }
 
 /** 凭据是否应走 CN 的 agent-v3 网关（只认 CN 区域：userRegion 优先，其次 host，最后 edition）。 */
@@ -218,12 +250,12 @@ const CAPABILITIES: AgentCapabilities = {
     tasks: '上游没有独立的活动任务接口（签到本身就是唯一的每日领取），这一项不适用。',
     chat: '流式对话走 SOLO 自定义 SSE，已转换成本插件的归一化事件；正文与思维链完整透出。',
     login:
-      '本机登录：先在 Trae 官方客户端（Trae CN / TRAE SOLO CN）登录，再点「读取登录态」或等自动读取；' +
-      '插件只读地读取本机登录态（桌面 storage.json / CLI token），不修改客户端文件。' +
-      '登录态临期会自动续期；也可以继续手工粘贴 access token。',
+      '网页授权登录：点「新建账号 / 登录」后浏览器打开 Trae 官方授权页，登录成功由本机回调（127.0.0.1:18080，占用时自动换端口）' +
+      '换取令牌并保存；不读也不改 Trae 客户端文件。登录态临期会自动续期（refreshToken 轮换后写回）；' +
+      '也兼容此前读取的本机登录态 / 手工粘贴的 access token。',
     credentials:
-      '推荐用本机登录（自动带上真实设备身份）；手工粘贴只需要 access token，' +
-      '设备指纹（machine_id / device_id）由本插件按账号自动派生，各账号互不相同。',
+      '推荐用网页授权登录（令牌由本插件自己持有）；手工粘贴只需要 access token，' +
+      '网页授权各次登录生成独立的设备指纹（machine_id / device_id），手工粘贴由本插件按账号自动派生。',
   },
 }
 
@@ -246,6 +278,12 @@ export class TraeAdapter extends BaseAdapter {
   private readonly refreshDeviceReader: (edition: TraeRefreshEdition) => TraeRefreshDevice | undefined
   /** 测试注入：取 agent-v3 需要的完整安装身份（默认读真实 storage.json）。 */
   private readonly identityReader: (edition: TraeRefreshEdition) => TraeAgentV3Identity | undefined
+  /** 测试注入：启动网页授权回调会话（默认 `startTraeOAuthFlow`）。 */
+  private readonly oauthFlowStarter: (options: { preferredPort?: number }) => Promise<TraeOAuthFlow>
+  /** 测试注入：用回调换凭据的 HTTP 客户端（默认走 `ctx.http`）。 */
+  private readonly oauthHttp: (ctx: AdapterContext) => TraeOAuthHttpClient
+  /** 当前挂着的网页授权会话（按登录状态对象身份索引，取消 / 结束 / 超时后清理）。 */
+  private readonly oauthFlows = new Map<object, TraeOAuthFlow>()
 
   constructor(options: TraeAdapterOptions = {}) {
     super({
@@ -253,7 +291,7 @@ export class TraeAdapter extends BaseAdapter {
       name: 'Trae',
       doc: 'https://www.trae.cn/',
       credentialHint:
-        '用「读取登录态」直接读本机 Trae 客户端登录态；也可以手工粘贴 access token（请求头 Authorization 里 Cloud-IDE-JWT 后面的那串）。',
+        '点「登录」在浏览器里完成 Trae 官方授权（自动回调保存）；也可以手工粘贴 access token（请求头 Authorization 里 Cloud-IDE-JWT 后面的那串）。',
       capabilities: CAPABILITIES,
       implemented: true,
     })
@@ -262,6 +300,22 @@ export class TraeAdapter extends BaseAdapter {
     this.localAuthReader = options.localAuthReader ?? (() => readTraeLocalAuth({ editionFilter: TRAE_CN_EDITIONS }))
     this.refreshDeviceReader = options.refreshDeviceReader ?? ((edition) => this.readRefreshDevice(edition))
     this.identityReader = options.identityReader ?? ((edition) => this.readAgentV3Identity(edition))
+    this.oauthFlowStarter = options.oauthFlowStarter ?? ((opts) => startTraeOAuthFlow(opts))
+    this.oauthHttp = options.oauthHttp ?? ((ctx) => async (url, init) => {
+      const result = await ctx.http(url, {
+        method: init.method,
+        headers: init.headers,
+        body: init.body,
+        timeoutMs: init.timeoutMs ?? TRAE_REQUEST_TIMEOUT_MS,
+        ...(init.signal === undefined ? {} : { signal: init.signal }),
+      })
+      return {
+        ok: result.ok,
+        status: result.status,
+        body: result.body,
+        ...(result.message === undefined ? {} : { message: result.message }),
+      }
+    })
   }
 
   /**
@@ -408,83 +462,125 @@ export class TraeAdapter extends BaseAdapter {
     return { ok: true, info }
   }
 
-  // ───────────────────── 本机登录（local 模式） ─────────────────────
+  // ───────────────────── 网页授权登录 ─────────────────────
 
   /**
-   * 本机登录入口。
+   * 发起一次 Trae 网页授权登录。
    *
-   * Trae 没有可用的网页授权流程 —— 登录态在 Trae 官方客户端里。这里返回
-   * `mode: 'local'`，账号页会提示「先在 Trae 客户端登录，然后等待/点读取登录态」，
-   * 之后由 {@link pollLogin} 只读地读取本机登录态。
+   * 起本机 `127.0.0.1` 回调服务（默认 18080，被占用时回退随机端口）并返回官方授权页
+   * `https://www.trae.cn/authorization?...`。浏览器完成授权后 Trae 会把
+   * `refreshToken / userInfo / userJwt` 回调到本机，`pollLogin` 再换本插件自己的令牌。
+   *
+   * ⚠️ 返回里**不带 `mode`**：客户端看到普通形态就会像其它平台一样打开 `authUrl`。
    */
-  async beginLogin(_ctx: AdapterContext): Promise<LoginStartResult> {
+  async beginLogin(ctx: AdapterContext): Promise<LoginStartResult> {
+    // 同一适配器上再次发起：把上一次还没完成的回调会话取消掉，避免遗留监听。
+    for (const [key, flow] of this.oauthFlows) {
+      flow.cancel('已被新的登录会话取代')
+      this.oauthFlows.delete(key)
+    }
+    let flow: TraeOAuthFlow
+    try {
+      flow = await this.oauthFlowStarter({ preferredPort: TRAE_OAUTH_CALLBACK_PORT })
+    } catch (error) {
+      throw new Error(
+        `无法发起 Trae 网页授权登录：${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    const state: { kind: 'oauth'; startedAt: number; flow: TraeOAuthFlow } = {
+      kind: 'oauth',
+      startedAt: Date.now(),
+      flow,
+    }
+    this.oauthFlows.set(state, flow)
+    ctx.log.info(`[trae] 已生成登录链接`, `回调地址 ${flow.callbackUrl}`)
     return {
-      mode: 'local',
-      authUrl: 'https://www.trae.cn/',
-      message:
-        '请先在 Trae 官方客户端（Trae CN / TRAE SOLO CN）登录，然后点「读取登录态」或等待自动读取。' +
-        '插件只读地读取本机登录态，不会修改客户端文件。',
-      expiresInSec: 600,
-      state: { kind: 'local', startedAt: Date.now() },
+      authUrl: flow.authUrl,
+      expiresInSec: TRAE_LOGIN_TIMEOUT_MS / 1000,
+      state,
     }
   }
 
   /**
-   * 轮询一次本机登录态：读到了就返回 ready（由宿主按 uid 建号 / 更新账号）。
+   * 轮询一次网页授权登录结果。
    *
-   * 只读：解析本机 `storage.json`（加密存储的解密只发生在内存里）或 CLI token 文件，
-   * 不写回任何 Trae 文件。读取失败 / 未找到时返回 pending（让用户继续等或去登录）。
+   * - 回调未到：pending（浏览器里还没完成授权 / 用户没点登录）；
+   * - 回调已到：用回调里的 refreshToken 走 `ExchangeToken`（与官方客户端同协议），再
+   *   `GetUserInfo` 补齐 uid / 昵称 / 脱敏手机号，返回 ready（由宿主按 uid 建号 / 更新账号）；
+   * - 回调失败（只有 PKCE code / 参数缺失）、换令牌失败、超时或会话异常：failed（该登录会话作废）。
+   *
+   * ⚠️ 只把回调地址当数据解析，不执行回调页面里的任何内容；令牌不经浏览器，只存在宿主进程里。
    */
   async pollLogin(state: unknown, ctx: AdapterContext): Promise<LoginPollResult> {
-    const flow = state as { kind?: unknown; startedAt?: unknown } | undefined
-    if (flow === undefined || flow.kind !== 'local') {
-      return { status: 'failed', message: 'Trae 本机登录会话状态异常，请重新发起' }
+    const flowState = state as { kind?: unknown; startedAt?: unknown; flow?: TraeOAuthFlow } | undefined
+    if (flowState === undefined || flowState.kind !== 'oauth' || flowState.flow === undefined) {
+      return { status: 'failed', message: 'Trae 登录会话状态异常，请重新发起' }
     }
-    let local: TraeLocalAuthState | undefined
+    const flow = flowState.flow
+    const forget = (): void => {
+      this.oauthFlows.delete(flowState as object)
+    }
+    // 宿主判定 10 分钟过期后不会再调 pollLogin；这里再兜一层，避免遗留监听。
+    if (typeof flowState.startedAt === 'number' && Date.now() - flowState.startedAt > TRAE_LOGIN_TIMEOUT_MS + 30_000) {
+      flow.cancel('TRAE 登录超时，请重新发起登录')
+      forget()
+      return { status: 'failed', message: 'TRAE 登录超时，请重新发起登录' }
+    }
+    const outcome = flow.getOutcome()
+    if (outcome.status === 'pending') {
+      return { status: 'pending', message: '等待浏览器完成 Trae 授权…' }
+    }
+    forget()
+    if (outcome.status === 'failed') {
+      flow.close()
+      return { status: 'failed', message: `TRAE 登录失败：${outcome.message}` }
+    }
     try {
-      local = this.localAuthReader()
+      const credential = await exchangeTraeOAuthCallback(outcome.info, {
+        machineId: flow.machineId,
+        deviceId: flow.deviceId,
+      }, {
+        http: this.oauthHttp(ctx),
+        oauthHost: TRAE_OAUTH_HOST,
+        clientId: TRAE_OAUTH_CLIENT_ID,
+        nowMs: ctx.now(),
+      })
+      const uid = credential.uid
+      if (uid === '') {
+        return { status: 'failed', message: 'TRAE 登录失败：未能确定账号 uid，请重试' }
+      }
+      const label = credential.nickname ?? credential.phone ?? credential.email ?? `Trae ${uid.slice(-4)}`
+      const credentials: AccountCredentials = {
+        token: credential.access_token,
+        refreshToken: credential.refresh_token,
+        ...(credential.expires_at === undefined ? {} : { expiresAt: Number(credential.expires_at) }),
+        ...(credential.refresh_expires_at === undefined ? {} : { refreshExpiresAt: Number(credential.refresh_expires_at) }),
+        uid,
+        ...(credential.nickname === undefined ? {} : { nickname: credential.nickname }),
+        ...(credential.phone === undefined ? {} : { phone: credential.phone }),
+        ...(credential.email === undefined ? {} : { email: credential.email }),
+        ...(credential.enterprise_id === undefined ? {} : { enterprise_id: credential.enterprise_id }),
+        machine_id: credential.machine_id,
+        device_id: credential.device_id,
+        // 网页授权走的是官方 OAuth 宿主（api.trae.com.cn）；续期默认按 edition 选主机，
+        // 这里显式记下登录来源，与旧版「读本机客户端」的凭据区分开。
+        host: TRAE_OAUTH_HOST,
+        edition: 'cn',
+        userRegion: 'CN',
+        source: 'browser',
+        accountKey: uid,
+      }
+      return {
+        status: 'ready',
+        label,
+        accountKey: uid,
+        credentials,
+        message: '已通过 Trae 官方网页授权登录',
+      }
     } catch (error) {
-      ctx.log.debug('读取 Trae 本机登录态失败', error instanceof Error ? error.message : String(error))
-      local = undefined
-    }
-    if (local === undefined) {
-      return {
-        status: 'pending',
-        message: '尚未在本机找到 Trae 登录态：请先打开 Trae 官方客户端完成登录，然后点「读取登录态」重试',
-      }
-    }
-    const creds = local.credentials
-    const uidValue = creds['uid']
-    const accountValue = creds['account']
-    const accountKey = typeof uidValue === 'string' && uidValue !== ''
-      ? uidValue
-      : typeof accountValue === 'string' && accountValue !== ''
-        ? accountValue
-        : undefined
-    if (accountKey === undefined) {
-      return {
-        status: 'pending',
-        message: '读到了本机 Trae 登录态，但里面没有账号标识（uid）；请确认 Trae 客户端已完全登录后重试',
-      }
-    }
-    const nickname = typeof creds['nickname'] === 'string' && creds['nickname'] !== ''
-      ? creds['nickname']
-      : undefined
-    // 桌面端登录态里通常只有 `account`（Trae 的用户名）；优先用它作为账号标签。
-    const accountName = typeof creds['account'] === 'string' && creds['account'] !== ''
-      ? creds['account']
-      : undefined
-    const label = nickname ?? accountName ?? (local.source === 'cli' ? 'Trae CLI 账号' : `Trae ${accountKey.slice(-4)}`)
-    return {
-      status: 'ready',
-      label,
-      accountKey,
-      credentials: {
-        ...creds,
-        uid: accountKey,
-        source: local.source === 'cli' ? 'local-cli' : 'local',
-      } as AccountCredentials,
-      message: `已读取本机 Trae 登录态（${local.edition}${local.source === 'cli' ? ' · CLI' : ''}）`,
+      const reason = error instanceof Error ? error.message : String(error)
+      ctx.log.warn('TRAE 网页授权换取令牌失败', `account=n/a`, reason.slice(0, 160))
+      return { status: 'failed', message: `TRAE 登录失败：${reason}` }
     }
   }
 
@@ -591,11 +687,15 @@ export class TraeAdapter extends BaseAdapter {
     const token = credential.access_token
     const refreshToken = credential.refresh_token
     const edition = normalizeRefreshEdition(credential.edition)
+    const source = typeof record.credentials.source === 'string' ? record.credentials.source : undefined
+    const browserLogin = source === 'browser'
     let device: TraeRefreshDevice | undefined
-    try {
-      device = this.refreshDeviceReader(edition)
-    } catch {
-      device = undefined
+    if (!browserLogin) {
+      try {
+        device = this.refreshDeviceReader(edition)
+      } catch {
+        device = undefined
+      }
     }
     try {
       const outcome = await refreshTraeCredential(
@@ -604,12 +704,14 @@ export class TraeAdapter extends BaseAdapter {
           userId: credential.uid,
           ...(credential.host === undefined ? {} : { host: credential.host }),
           edition,
+          ...(source === undefined ? {} : { source }),
         },
         {
           http: async (url, init) => this.refreshHttp(ctx, url, init),
           ...(signal === undefined ? {} : { signal }),
           ...(device === undefined ? {} : { device }),
           platform: process.platform,
+          ...(browserLogin ? { preferLegacy: true } : {}),
         },
       )
       // 刷新期间用户可能已经换了号 / 重新读了本机登录态：不要把旧请求的结果盖上去。
@@ -633,7 +735,7 @@ export class TraeAdapter extends BaseAdapter {
       const reason = error instanceof Error ? error.message : String(error)
       // ⚠️ 不把错误原文整段打出来：里面可能带响应片段。只留分类后的短原因。
       ctx.log.warn(
-        'TRAE 续期失败，本轮沿用旧凭证（60 秒内不重复刷新）；若持续失败请重新读取本机登录态或重新粘贴',
+        'TRAE 续期失败，本轮沿用旧凭证（60 秒内不重复刷新）；若持续失败请重新网页授权登录（或重新粘贴/读取本机登录态）',
         `account=${record.id}`,
         reason.slice(0, 160),
       )

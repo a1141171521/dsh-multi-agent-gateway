@@ -1,5 +1,21 @@
 # 中转故障规则记录
 
+## 2026-12-29 · Trae：网页授权登录（不依赖官方客户端）
+
+**症状**：Trae 恢复上架后只能「读取本机官方客户端登录态」或手工粘贴 token；本机没有安装官方客户端、或客户端登录态已过期时，用户没有任何自助登录入口。
+
+**根因**：`TraeAdapter` 只有本机读取路径，没有网页授权流程；而官方网页端 `https://www.trae.cn/authorization` 走的是 OAuth 授权码 + PKCE 回调，插件此前未移植该协议。
+
+**修法**：
+
+- **网页授权（`mode: 'browser'`）**：`src/vendor/trae/trae-oauth.ts` 生成授权 URL（`auth_callback_url` 指向本机回环 `http://127.0.0.1:<port>/callback`、`client_id`、PKCE `code_challenge`、`login_trace_id` 等 18 个参数）；`beginLogin` 在 `127.0.0.1` 上起临时回调服务器并返回 `authUrl`，用户浏览器完成授权后回调带 `authorization_code`，`pollLogin` 立即用 `ExchangeToken`（Solo ClientId `en1oxy7wnw8j9n`，旧契约）换取 access/refresh token，再用 `GetUserInfo` 补齐 `uid`、昵称、手机号，按 `uid` 建号或更新。
+- **续期**：`source: 'browser'` 的凭据只能走旧契约（Solo ClientId），`refreshTraeCredential` 新增 `preferLegacy`/`legacyClientId` 选项；本机 `storage.json` 登录态仍优先走 v3（带 `DeviceProof`），失败回退旧契约。
+- **兼容**：手工粘贴 token、读取本机 `storage.json` / CLI token 的路径保持不变。
+
+**证据**：`node --test test/adapters/trae-local-auth.test.mjs test/adapters/trae-agent-v3.test.mjs test/adapters/trae.test.mjs` 通过；全量 `npm test` host 991/991、client 91/91、冒烟通过。网页授权流程有单测覆盖：URL 参数、回调解析、PKCE、真实 `startTraeOAuthFlow({preferredPort:0})` 回环回调 200→ready 与 404/405/400→failed。
+
+**检测**：`node --test test/adapters/trae-local-auth.test.mjs`（41 条）。
+
 ## 2026-12-29 · Trae：恢复上架（本机登录态 / 自动续期 / 16 位签到设备号 / CN agent-v3 对话）
 
 **症状**：Trae 于 2026-11-02 因「没有登录流程」被下架（issue #9），用户只能手工粘贴 access token；凭据过期后对话直接 401/403；即便凭据有效，旧对话端点 `llm_utils_chat` 对 2026-12 之后的 CN 账号也返回 `403 {"code":4011,"message":"access_rejected [U002]"}`；签到请求常被上游以 9074 拒绝。

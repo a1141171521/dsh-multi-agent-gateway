@@ -8,13 +8,12 @@
 
 ---
 
-## 1. Trae（协议层已实现，默认隐藏）
+## 1. Trae（已恢复上架，见 7.3）
 
-适配器可运行（模型目录 / 签到 / 余额 / 流式对话），但**本机没有 Trae 账号、一次真上游
-都没打过**，所以 `visible: false`，界面上不出现 —— 不把没验证过的东西摆给用户。
-
-真机验证通过后，把 `trae` 加进 `src/config.ts` 的 `DEFAULT_VISIBLE_AGENTS` 即可显示，
-别处不用改。
+已补齐登录流程并在真机上验证过 CN 账号（目录 / 余额 / 对话 / 只读签到状态），
+`trae` 已在 `DEFAULT_VISIBLE_AGENTS` 中可见。剩余待办见 7.3 末尾：
+sg / solo-sg 的刷新主机与对话未做真机验证；网页授权登录（`mode: 'browser'`）以外的本机登录态
+仍要求官方客户端已登录且 token 未过期。
 
 ---
 
@@ -80,11 +79,13 @@ WorkBuddy 的 /auth/token?state= 会被每 5 秒问一次，最长问到过期�
 1. 授权完成后 3～5 秒内界面自己变绿；
 2. 过期后停在 expired 而不是无限轮询。
 
-### 7.3 Trae：已恢复（2026-12-28）
+### 7.3 Trae：已恢复（2026-12-28，2026-12-29 补网页授权登录）
 
 2026-11-02（issue #9）因缺少 `beginLogin` / `pollLogin` 整条下架；2026-12-28 已补齐并恢复：
 
-- 登录：`mode: 'local'`，只读本机 Trae 客户端 `storage.json`（内存解密）或 CLI token，按 `uid` 建号；
+- 登录：`mode: 'browser'` 网页授权（本机回环 127.0.0.1 接收回调 + PKCE，`beginLogin` 返回 authUrl，
+  `pollLogin` 轮询回调结果并用 `ExchangeToken` 换取 JWT），不依赖本机是否装有官方客户端或客户端是否已登录；
+- 兼容：手工粘贴 token、只读本机 `storage.json` / CLI token（`mode: 'local'`）仍保留；
 - 续期：临近过期（5 分钟内）或真实鉴权失败时刷新一次，新契约 `/trae/api/v3/oauth/ExchangeToken`
   带 RSA-SHA256 `DeviceProof` 签名，无密钥对或失败回退旧契约；refresh token 轮换落盘；
 - 签到：16 位纯数字设备号（`[10^15, 10^16)`，9074 时轮换代次）；
